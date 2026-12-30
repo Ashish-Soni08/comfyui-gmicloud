@@ -127,7 +127,7 @@ def compute_node_fingerprint(
             hasher.update(b"\x00tensor\x00")
             hasher.update(str(arr.dtype).encode("utf-8"))
             hasher.update(str(arr.shape).encode("utf-8"))
-            hasher.update(memoryview(arr).cast("B"))
+            hasher.update(arr.tobytes())
         else:
             hasher.update(key.encode("utf-8"))
             hasher.update(type(val).__name__.encode("utf-8"))
