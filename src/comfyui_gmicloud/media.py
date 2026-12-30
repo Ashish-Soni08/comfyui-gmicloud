@@ -109,12 +109,12 @@ def decode_images_to_numpy(image_bytes_list: Sequence[bytes]) -> Float32Array:
     target_size = decoded[0].size
 
     frames: list[Float32Array] = []
-    for img in decoded:
-        if img.mode != target_mode:
-            img = img.convert(target_mode)
-        if img.size != target_size:
-            img = img.resize(target_size, Image.Resampling.LANCZOS)
-        frame = np.asarray(img, dtype=np.float32) / 255.0
+    for decoded_img in decoded:
+        if decoded_img.mode != target_mode:
+            decoded_img = decoded_img.convert(target_mode)
+        if decoded_img.size != target_size:
+            decoded_img = decoded_img.resize(target_size, Image.Resampling.LANCZOS)
+        frame = np.asarray(decoded_img, dtype=np.float32) / 255.0
         frames.append(frame)
 
     return np.stack(frames, axis=0).astype(np.float32, copy=False)
