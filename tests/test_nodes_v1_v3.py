@@ -1,10 +1,11 @@
-"""Contract tests for ComfyUI V1/V3 nodes, conditional loader, and live verifier gate."""
+"""Contract tests for ComfyUI V1/V3 nodes, conditional loader, caching, and live verifier gate."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
 import io
+import os
 import subprocess
 import sys
 import types
@@ -14,6 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import comfyui_gmicloud
 from comfyui_gmicloud.nodes_v1 import (
     NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS,
@@ -35,7 +37,7 @@ from tests.conftest import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _install_fake_comfy_api(monkeypatch: pytest.MonkeyPatch) -> Any:
+def install_fake_comfy_api(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Install a minimal stub of comfy_api.latest matching ComfyUI V3's public contract."""
     comfy_api_pkg = types.ModuleType("comfy_api")
     latest_mod = types.ModuleType("comfy_api.latest")
@@ -96,7 +98,8 @@ def _install_fake_comfy_api(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setitem(sys.modules, "comfy_api", comfy_api_pkg)
     monkeypatch.setitem(sys.modules, "comfy_api.latest", latest_mod)
-    sys.modules.pop("comfyui_gmicloud.nodes_v3", None)
+    monkeypatch.delitem(sys.modules, "comfyui_gmicloud.nodes_v3", raising=False)
+    monkeypatch.delattr(comfyui_gmicloud, "nodes_v3", raising=False)
     return FakeVideoFromFile
 
 
@@ -128,15 +131,18 @@ def test_conditional_root_loader_v1_fallback_when_comfy_api_absent(
     }
 
 
-def test_conditional_root_loader_v3_only_when_comfy_api_present(
+def test_conditional_root_loader_v3_only_and_zero_v3_to_v1_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_fake_comfy_api(monkeypatch)
+    install_fake_comfy_api(monkeypatch)
+    monkeypatch.delitem(sys.modules, "comfyui_gmicloud.nodes_v1", raising=False)
     mod = _load_root_init("comfyui_gmicloud_root_v3_test")
 
     # CRITICAL ComfyUI invariant: NODE_CLASS_MAPPINGS must NOT be exported when V3 is active.
     assert hasattr(mod, "comfy_entrypoint")
     assert not hasattr(mod, "NODE_CLASS_MAPPINGS")
+    # V3 must not import V1
+    assert "comfyui_gmicloud.nodes_v1" not in sys.modules
 
     ext = asyncio.run(mod.comfy_entrypoint())
     nodes = asyncio.run(ext.get_node_list())
@@ -149,6 +155,72 @@ def test_conditional_root_loader_v3_only_when_comfy_api_present(
         "GMICloudTextToSpeech",
         "GMICloudLLMPromptEnhancer",
     ]
+
+
+def test_seed_control_after_generate_false_and_tts_blank_voice_default_in_v1_and_v3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_comfy_api(monkeypatch)
+    from comfyui_gmicloud import nodes_v3
+
+    for node_id in ("GMICloudTextToImage", "GMICloudTextToVideo", "GMICloudImageToVideo"):
+        v1_seed = NODE_CLASS_MAPPINGS[node_id].INPUT_TYPES()["optional"]["seed"]
+        assert v1_seed[1].get("control_after_generate") is False
+
+        v3_cls = getattr(nodes_v3, node_id)
+        v3_inputs = {inp["name"]: inp for inp in v3_cls.define_schema().inputs}
+        assert v3_inputs["seed"].get("control_after_generate") is False
+
+    assert (
+        NODE_CLASS_MAPPINGS["GMICloudTextToSpeech"].INPUT_TYPES()["required"]["voice_id"][1][
+            "default"
+        ]
+        == ""
+    )
+    v3_tts_inputs = {
+        inp["name"]: inp for inp in nodes_v3.GMICloudTextToSpeech.define_schema().inputs
+    }
+    assert v3_tts_inputs["voice_id"]["default"] == ""
+
+
+def test_is_changed_and_fingerprint_handle_omitted_linked_inputs_and_hash_tensor_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_comfy_api(monkeypatch)
+    from comfyui_gmicloud import nodes_v3
+
+    # Legacy V1 omits linked required inputs (first_frame, prompt, text) from IS_CHANGED kwargs.
+    fp_i2v_omitted = GMICloudImageToVideoNode.IS_CHANGED(model="veo-3.1-fast-generate-001", seed=42)
+    assert isinstance(fp_i2v_omitted, str) and len(fp_i2v_omitted) == 64
+    assert isinstance(GMICloudTextToImageNode.IS_CHANGED(model="seedream-5.0-lite", seed=42), str)
+    assert isinstance(GMICloudTextToVideoNode.IS_CHANGED(seed=42), str)
+    assert isinstance(GMICloudTextToSpeechNode.IS_CHANGED(model="inworld-tts-2"), str)
+    assert isinstance(
+        nodes_v3.GMICloudImageToVideo.fingerprint_inputs(
+            model="veo-3.1-fast-generate-001", seed=42
+        ),
+        str,
+    )
+
+    # Equal-shape IMAGE tensors with distinct pixel contents must produce distinct digests.
+    frame_a = np.zeros((1, 16, 16, 3), dtype=np.float32)
+    frame_b = np.ones((1, 16, 16, 3), dtype=np.float32)
+    frame_a_copy = np.zeros((1, 16, 16, 3), dtype=np.float32)
+
+    fp_v1_a = GMICloudImageToVideoNode.IS_CHANGED(first_frame=frame_a, prompt="Pan", seed=7)
+    fp_v1_b = GMICloudImageToVideoNode.IS_CHANGED(first_frame=frame_b, prompt="Pan", seed=7)
+    fp_v1_a2 = GMICloudImageToVideoNode.IS_CHANGED(first_frame=frame_a_copy, prompt="Pan", seed=7)
+    assert fp_v1_a != fp_v1_b
+    assert fp_v1_a == fp_v1_a2
+
+    fp_v3_a = nodes_v3.GMICloudImageToVideo.fingerprint_inputs(
+        first_frame=frame_a, prompt="Pan", seed=7
+    )
+    fp_v3_b = nodes_v3.GMICloudImageToVideo.fingerprint_inputs(
+        first_frame=frame_b, prompt="Pan", seed=7
+    )
+    assert fp_v3_a != fp_v3_b
+    assert fp_v3_a == fp_v1_a
 
 
 def _setup_full_mock_gmi(mock_server: MockHttpServer, secondary_server: MockHttpServer) -> None:
@@ -204,10 +276,10 @@ def _setup_full_mock_gmi(mock_server: MockHttpServer, secondary_server: MockHttp
     mock_server.add_json_route(
         "POST",
         "/v1/chat/completions",
-        lambda _r: (
+        lambda req: (
             200,
             {
-                "model": "deepseek-ai/DeepSeek-V3-0324",
+                "model": req.json()["model"],
                 "choices": [{"message": {"role": "assistant", "content": "Cinematic prompt"}}],
             },
         ),
@@ -226,13 +298,19 @@ def _setup_full_mock_gmi(mock_server: MockHttpServer, secondary_server: MockHttp
     )
 
 
-def test_all_six_v1_nodes_execute_and_fingerprint(
+def test_all_six_v1_nodes_execute_end_to_end(
     mock_server: MockHttpServer,
     secondary_server: MockHttpServer,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _setup_full_mock_gmi(mock_server, secondary_server)
     monkeypatch.setenv("GMI_API_KEY", "env-key-123")
+    # Isolate V1 video writes to pytest tmp_path via a fake folder_paths module.
+    fake_folder_paths = types.ModuleType("folder_paths")
+    fake_folder_paths.get_output_directory = lambda: str(tmp_path)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+
     creds = mock_server.make_credentials()
 
     assert len(NODE_CLASS_MAPPINGS) == 6
@@ -241,11 +319,9 @@ def test_all_six_v1_nodes_execute_and_fingerprint(
         spec = node_cls.INPUT_TYPES()
         assert "required" in spec
 
-    # 1. Credentials node
     (resolved_creds,) = GMICloudCredentialsNode().execute(env_var_name="GMI_API_KEY")
     assert str(resolved_creds.api_key) == "env-key-123"
 
-    # 2. LLM Prompt Enhancer (Router mode)
     enhanced, selected_model = GMICloudLLMPromptEnhancerNode().execute(
         prompt="Observatory dome",
         preset="cinematic_video",
@@ -255,7 +331,6 @@ def test_all_six_v1_nodes_execute_and_fingerprint(
     assert enhanced == "Router prompt"
     assert selected_model == "Qwen/Qwen3-235B"
 
-    # 3. Text to Image + IS_CHANGED caching semantics
     fp_rand_1 = GMICloudTextToImageNode.IS_CHANGED(
         prompt="Cabin", model="seedream-5.0-lite", aspect_or_size="1:1 (2048x2048)", seed=-1
     )
@@ -281,7 +356,6 @@ def test_all_six_v1_nodes_execute_and_fingerprint(
     assert img_urls.endswith("/out/img.png")
     assert img_req == "req-seedream-5.0-lite"
 
-    # 4. Text to Video (V1 returns saved local MP4 path)
     t2v_path, t2v_url, _ = GMICloudTextToVideoNode().execute(
         prompt="Waves",
         model="veo-3.1-fast-generate-001",
@@ -290,10 +364,10 @@ def test_all_six_v1_nodes_execute_and_fingerprint(
         duration_seconds=6,
         credentials=creds,
     )
+    assert Path(t2v_path).parent == tmp_path
     assert Path(t2v_path).read_bytes() == SAMPLE_MP4_BYTES
     assert t2v_url.endswith("/out/vid.mp4")
 
-    # 5. Image to Video (auto-upload IMAGE tensor -> /upload-url -> MP4)
     i2v_path, i2v_url, _ = GMICloudImageToVideoNode().execute(
         first_frame=img_tensor,
         prompt="Camera pan",
@@ -303,14 +377,14 @@ def test_all_six_v1_nodes_execute_and_fingerprint(
         duration_seconds=3,
         credentials=creds,
     )
+    assert Path(i2v_path).parent == tmp_path
     assert Path(i2v_path).read_bytes() == SAMPLE_MP4_BYTES
     assert i2v_url.endswith("/out/vid.mp4")
 
-    # 6. Text to Speech
     audio, audio_url, _ = GMICloudTextToSpeechNode().execute(
         text="Hello world",
         model="inworld-tts-2",
-        voice_id="Dennis",
+        voice_id="",
         credentials=creds,
     )
     assert audio["sample_rate"] == 48000
@@ -323,7 +397,7 @@ def test_all_six_v3_nodes_execute_with_video_from_file(
     secondary_server: MockHttpServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_video_cls = _install_fake_comfy_api(monkeypatch)
+    fake_video_cls = install_fake_comfy_api(monkeypatch)
     _setup_full_mock_gmi(mock_server, secondary_server)
     monkeypatch.setenv("GMI_API_KEY", "v3-env-key")
     creds = mock_server.make_credentials()
@@ -375,7 +449,7 @@ def test_all_six_v3_nodes_execute_with_video_from_file(
     tts_out = nodes_v3.GMICloudTextToSpeech.execute(
         text="Welcome",
         model="inworld-tts-2",
-        voice_id="Dennis",
+        voice_id="",
         credentials=creds,
     )
     assert tts_out.args[0]["sample_rate"] == 48000
@@ -384,11 +458,14 @@ def test_all_six_v3_nodes_execute_with_video_from_file(
 
 def test_verify_live_script_safety_gates() -> None:
     script = REPO_ROOT / "scripts" / "verify_live.py"
+    clean_env = {k: v for k, v in os.environ.items() if k != "GMI_API_KEY"}
+
     # Gate 1: Refuses without --confirm-spend
     res1 = subprocess.run(
         [sys.executable, str(script)],
         capture_output=True,
         text=True,
+        env=clean_env,
         check=False,
     )
     assert res1.returncode == 2
@@ -399,18 +476,31 @@ def test_verify_live_script_safety_gates() -> None:
         [sys.executable, str(script), "--confirm-spend"],
         capture_output=True,
         text=True,
-        env={"PATH": "/usr/bin:/bin"},
+        env=clean_env,
         check=False,
     )
     assert res2.returncode == 2
     assert "GMI_API_KEY" in res2.stderr
 
-    # Gate 3: Refuses when estimated spend exceeds --max-usd
+    # Gate 3: Refuses NaN / Inf --max-usd
+    fake_key_env = {**clean_env, "GMI_API_KEY": "fake-key-never-sent"}
+    for bad_cap in ("nan", "inf", "-1"):
+        res_bad = subprocess.run(
+            [sys.executable, str(script), "--confirm-spend", "--max-usd", bad_cap],
+            capture_output=True,
+            text=True,
+            env=fake_key_env,
+            check=False,
+        )
+        assert res_bad.returncode == 2
+        assert "--max-usd" in res_bad.stderr
+
+    # Gate 4: Refuses when estimated spend exceeds --max-usd
     res3 = subprocess.run(
         [sys.executable, str(script), "--confirm-spend", "--max-usd", "0.10"],
         capture_output=True,
         text=True,
-        env={"PATH": "/usr/bin:/bin", "GMI_API_KEY": "fake-key-never-sent"},
+        env=fake_key_env,
         check=False,
     )
     assert res3.returncode == 2

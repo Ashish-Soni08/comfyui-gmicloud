@@ -1,14 +1,15 @@
-"""Pure media codecs between GMI Cloud binary artifacts and ComfyUI IMAGE/AUDIO/VIDEO types."""
+"""Pure media codecs between GMI Cloud binary artifacts and ComfyUI IMAGE/AUDIO/MP4 types."""
 
 from __future__ import annotations
 
 import io
+import os
 import re
 import tempfile
 import wave
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,6 +22,24 @@ Float32Array = NDArray[np.float32]
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
+class ComfyAudio(TypedDict):
+    """ComfyUI native AUDIO dictionary contract."""
+
+    waveform: Any
+    sample_rate: int
+
+
+def sanitize_filename_token(
+    token: str,
+    *,
+    fallback: str = "artifact",
+    max_length: int = 128,
+) -> str:
+    """Sanitize an untrusted identifier into a safe, bounded single-component filename token."""
+    cleaned = _SAFE_FILENAME_RE.sub("_", token).strip("_")[:max_length].strip("_")
+    return cleaned or fallback
+
+
 def _try_import_torch() -> Any | None:
     try:
         import torch  # type: ignore[import-not-found]
@@ -29,9 +48,21 @@ def _try_import_torch() -> Any | None:
     return torch
 
 
+def _try_import_pyav() -> Any | None:
+    try:
+        import av  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return av
+
+
 def _image_to_numpy(image: Any) -> NDArray[Any]:
     if hasattr(image, "detach") and hasattr(image, "cpu") and hasattr(image, "numpy"):
-        arr: NDArray[Any] = image.detach().cpu().numpy()
+        tensor = image.detach().cpu()
+        # PyTorch bfloat16 tensors cannot convert directly to NumPy without casting to float32.
+        if "bfloat16" in str(getattr(tensor, "dtype", "")) and hasattr(tensor, "float"):
+            tensor = tensor.float()
+        arr: NDArray[Any] = tensor.numpy()
         return arr
     return np.asarray(image)
 
@@ -102,7 +133,7 @@ def decode_images_to_numpy(image_bytes_list: Sequence[bytes]) -> Float32Array:
                 else:
                     converted = img.convert("RGB")
                 decoded.append(converted)
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
             raise GMIProtocolError(f"Failed to decode image artifact #{idx + 1}: {exc}") from exc
 
     target_mode = "RGBA" if has_alpha else "RGB"
@@ -136,44 +167,63 @@ def _decode_pcm_wav(audio_bytes: bytes) -> tuple[Float32Array, int]:
             sample_rate = wf.getframerate()
             num_frames = wf.getnframes()
             raw_frames = wf.readframes(num_frames)
-    except wave.Error as exc:
+    except (wave.Error, EOFError, OSError) as exc:
         raise GMIProtocolError(f"Invalid WAV audio payload: {exc}") from exc
 
-    if channels < 1 or sample_rate < 1 or num_frames < 1:
+    if channels < 1 or sample_rate < 1 or num_frames < 1 or not raw_frames:
         raise GMIProtocolError("WAV audio payload contains no audio samples.")
-
-    if sample_width == 1:
-        samples = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sample_width == 2:
-        samples = np.frombuffer(raw_frames, dtype="<i2").astype(np.float32) / 32768.0
-    elif sample_width == 3:
-        raw_u8 = np.frombuffer(raw_frames, dtype=np.uint8).reshape(-1, 3)
-        signed = (
-            raw_u8[:, 0].astype(np.int32)
-            | (raw_u8[:, 1].astype(np.int32) << 8)
-            | (raw_u8[:, 2].astype(np.int32) << 16)
-        )
-        signed = np.where(signed & 0x800000, signed - 0x1000000, signed)
-        samples = signed.astype(np.float32) / 8388608.0
-    elif sample_width == 4:
-        samples = np.frombuffer(raw_frames, dtype="<i4").astype(np.float32) / 2147483648.0
-    else:
+    if sample_width not in (1, 2, 3, 4):
         raise GMIProtocolError(f"Unsupported WAV sample width: {sample_width} bytes.")
 
-    interleaved = samples.reshape(-1, channels)
+    frame_bytes = channels * sample_width
+    if len(raw_frames) % frame_bytes != 0:
+        raise GMIProtocolError(
+            f"WAV audio payload is truncated or misaligned ({len(raw_frames)} bytes for "
+            f"{channels} channels x {sample_width}-byte samples)."
+        )
+
+    try:
+        if sample_width == 1:
+            samples = (np.frombuffer(raw_frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sample_width == 2:
+            samples = np.frombuffer(raw_frames, dtype="<i2").astype(np.float32) / 32768.0
+        elif sample_width == 3:
+            raw_u8 = np.frombuffer(raw_frames, dtype=np.uint8).reshape(-1, 3)
+            signed = (
+                raw_u8[:, 0].astype(np.int32)
+                | (raw_u8[:, 1].astype(np.int32) << 8)
+                | (raw_u8[:, 2].astype(np.int32) << 16)
+            )
+            signed = np.where(signed & 0x800000, signed - 0x1000000, signed)
+            samples = signed.astype(np.float32) / 8388608.0
+        else:
+            samples = np.frombuffer(raw_frames, dtype="<i4").astype(np.float32) / 2147483648.0
+
+        interleaved = samples.reshape(-1, channels)
+    except ValueError as exc:
+        raise GMIProtocolError(f"Invalid WAV sample buffer: {exc}") from exc
+
     planar = np.transpose(interleaved, (1, 0))  # [C, T]
     waveform = np.clip(planar[np.newaxis, :, :], -1.0, 1.0).astype(np.float32, copy=False)
     return waveform, int(sample_rate)
 
 
+def _append_resampled_frames(frames: Sequence[Any], chunks: list[Float32Array]) -> None:
+    for resampled in frames:
+        arr = np.asarray(resampled.to_ndarray(), dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[np.newaxis, :]
+        if arr.size > 0:
+            chunks.append(arr)
+
+
 def _decode_audio_with_pyav(audio_bytes: bytes) -> tuple[Float32Array, int]:
-    try:
-        import av  # type: ignore[import-not-found]
-    except ImportError as exc:
+    av = _try_import_pyav()
+    if av is None:
         raise GMIError(
             "Decoding non-WAV audio (MP3/FLAC) requires PyAV ('av'), which is bundled with "
             "ComfyUI. Install 'av' or choose audio_format='wav'."
-        ) from exc
+        )
 
     try:
         chunks: list[Float32Array] = []
@@ -186,20 +236,21 @@ def _decode_audio_with_pyav(audio_bytes: bytes) -> tuple[Float32Array, int]:
             resampler = av.AudioResampler(format="fltp")
             for frame in container.decode(stream):
                 sample_rate = int(frame.sample_rate)
-                for resampled in resampler.resample(frame):
-                    arr = np.asarray(resampled.to_ndarray(), dtype=np.float32)
-                    if arr.ndim == 1:
-                        arr = arr[np.newaxis, :]
-                    chunks.append(arr)
+                _append_resampled_frames(resampler.resample(frame), chunks)
+            # Flush buffered resampler tail at EOF so trailing samples are never lost.
+            flushed = resampler.resample(None)
+            if flushed:
+                _append_resampled_frames(flushed, chunks)
+
+        if not chunks or sample_rate <= 0:
+            raise GMIProtocolError("Decoded audio stream contained zero samples.")
+
+        combined = np.concatenate(chunks, axis=1)  # [C, T]
     except GMIError:
         raise
     except Exception as exc:
         raise GMIProtocolError(f"Failed to decode audio bytes via PyAV: {exc}") from exc
 
-    if not chunks or sample_rate <= 0:
-        raise GMIProtocolError("Decoded audio stream contained zero samples.")
-
-    combined = np.concatenate(chunks, axis=1)  # [C, T]
     waveform = np.clip(combined[np.newaxis, :, :], -1.0, 1.0).astype(np.float32, copy=False)
     return waveform, sample_rate
 
@@ -209,11 +260,16 @@ def decode_audio_bytes(audio_bytes: bytes) -> tuple[Float32Array, int]:
     if len(audio_bytes) < 12:
         raise GMIProtocolError("Audio payload is too short to be valid audio.")
     if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        return _decode_pcm_wav(audio_bytes)
+        try:
+            return _decode_pcm_wav(audio_bytes)
+        except GMIProtocolError:
+            if _try_import_pyav() is not None:
+                return _decode_audio_with_pyav(audio_bytes)
+            raise
     return _decode_audio_with_pyav(audio_bytes)
 
 
-def to_comfy_audio(waveform: Float32Array, sample_rate: int) -> dict[str, Any]:
+def to_comfy_audio(waveform: Float32Array, sample_rate: int) -> ComfyAudio:
     """Wrap (waveform [1, C, T], sample_rate) into ComfyUI's AUDIO dict contract."""
     torch = _try_import_torch()
     tensor_or_arr: Any = (
@@ -223,20 +279,13 @@ def to_comfy_audio(waveform: Float32Array, sample_rate: int) -> dict[str, Any]:
 
 
 def resolve_video_output_dir(output_dir: Path | None = None) -> Path:
-    """Resolve ComfyUI's output directory if available, else a dedicated temp directory."""
+    """Resolve the target video directory (explicit path or a dedicated temp directory)."""
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         return output_dir
-    try:
-        import folder_paths  # type: ignore[import-not-found]
-
-        comfy_dir = Path(folder_paths.get_output_directory())
-        comfy_dir.mkdir(parents=True, exist_ok=True)
-        return comfy_dir
-    except ImportError:
-        fallback = Path(tempfile.gettempdir()) / "comfyui_gmicloud"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+    fallback = Path(tempfile.gettempdir()) / "comfyui_gmicloud"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def save_video_bytes(
@@ -245,20 +294,28 @@ def save_video_bytes(
     request_id: str,
     output_dir: Path | None = None,
 ) -> Path:
-    """Persist MP4 bytes to disk under a sanitized filename derived from request_id."""
+    """Atomically persist MP4 bytes to disk under a sanitized filename derived from request_id."""
     if not video_bytes:
         raise GMIProtocolError("Cannot save empty video bytes.")
     target_dir = resolve_video_output_dir(output_dir)
-    safe_id = _SAFE_FILENAME_RE.sub("_", request_id).strip("_") or "video"
+    safe_id = sanitize_filename_token(request_id, fallback="video")
     path = target_dir / f"gmicloud_{safe_id}.mp4"
-    path.write_bytes(video_bytes)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_dir,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(video_bytes)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return path
-
-
-def to_comfy_video_v3(video_bytes: bytes) -> Any:
-    """Wrap MP4 bytes in ComfyUI V3 InputImpl.VideoFromFile for direct SaveVideo compatibility."""
-    if not video_bytes:
-        raise GMIProtocolError("Cannot wrap empty video bytes.")
-    from comfy_api.latest import InputImpl  # type: ignore[import-not-found]
-
-    return InputImpl.VideoFromFile(io.BytesIO(video_bytes))

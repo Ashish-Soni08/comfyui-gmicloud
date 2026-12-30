@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
+import httpx
 import pytest
 
+from comfyui_gmicloud import client as client_mod
 from comfyui_gmicloud.client import LlmClient, RequestQueueClient
-from comfyui_gmicloud.credentials import ModelId, PublicMediaUrl
+from comfyui_gmicloud.credentials import ModelId, PublicMediaUrl, RequestId
 from comfyui_gmicloud.errors import (
     GMIApiError,
     GMIAuthError,
     GMIJobFailedError,
     GMIJobTimeoutError,
+    GMINetworkError,
+    GMIProtocolError,
     GMIRateLimitError,
+    GMIValidationError,
 )
 from tests.conftest import MockHttpServer, RecordedRequest
 
@@ -70,8 +77,54 @@ def test_sync_success_without_inline_outcome_triggers_single_get(
     with RequestQueueClient(mock_server.make_credentials(), sleep_fn=lambda _: None) as client:
         job = client.submit_and_wait(ModelId("minimax-tts-speech-2.8-hd"), {"text": "Hi"})
 
-    assert job.outcome is not None
+    assert job.outcome == {"media_urls": [{"id": "1", "url": f"{mock_server.base_url}/a.mp3"}]}
     assert [r.method for r in mock_server.recorded] == ["POST", "GET"]
+
+
+def test_sync_success_with_eventually_consistent_outcome_retries_until_hydrated(
+    mock_server: MockHttpServer,
+) -> None:
+    polls = iter(
+        [
+            {"request_id": "req-ec-1", "model": "minimax-tts-speech-2.8-hd", "status": "success"},
+            {
+                "request_id": "req-ec-1",
+                "model": "minimax-tts-speech-2.8-hd",
+                "status": "processing",
+            },
+            {
+                "request_id": "req-ec-1",
+                "model": "minimax-tts-speech-2.8-hd",
+                "status": "success",
+                "outcome": {"audio_url": f"{mock_server.base_url}/out.mp3"},
+            },
+        ]
+    )
+    mock_server.add_json_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _r: (
+            200,
+            {"request_id": "req-ec-1", "model": "minimax-tts-speech-2.8-hd", "status": "success"},
+        ),
+    )
+    mock_server.add_json_route(
+        "GET",
+        "/api/v1/ie/requestqueue/apikey/requests/req-ec-1",
+        lambda _r: (200, next(polls)),
+    )
+
+    sleeps: list[float] = []
+    with RequestQueueClient(mock_server.make_credentials(), sleep_fn=sleeps.append) as client:
+        job = client.submit_and_wait(
+            ModelId("minimax-tts-speech-2.8-hd"),
+            {"text": "Hi"},
+            poll_interval_seconds=1.0,
+            max_wait_seconds=30.0,
+        )
+
+    assert job.outcome == {"audio_url": f"{mock_server.base_url}/out.mp3"}
+    assert len(sleeps) == 2
 
 
 def test_async_polling_queued_to_processing_to_success(mock_server: MockHttpServer) -> None:
@@ -122,6 +175,117 @@ def test_async_polling_queued_to_processing_to_success(mock_server: MockHttpServ
     assert len(sleeps) == 3
     assert sleeps[0] == 2.0
     assert sleeps[1] > sleeps[0]
+
+
+def test_transient_429_during_poll_backs_off_and_recovers_and_preserves_request_id(
+    mock_server: MockHttpServer,
+) -> None:
+    poll_responses = iter(
+        [
+            (429, {"Retry-After": "4.0"}, {"error": "rate limited"}),
+            (
+                200,
+                {},
+                {
+                    "request_id": "req-rl-ok",
+                    "model": "wan3.0-video",
+                    "status": "success",
+                    "outcome": {"video_url": f"{mock_server.base_url}/ok.mp4"},
+                },
+            ),
+        ]
+    )
+    mock_server.add_json_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _r: (
+            200,
+            {"request_id": "req-rl-ok", "model": "wan3.0-video", "status": "queued"},
+        ),
+    )
+    mock_server.add_json_route(
+        "GET",
+        "/api/v1/ie/requestqueue/apikey/requests/req-rl-ok",
+        lambda _r: next(poll_responses),
+    )
+
+    sleeps: list[float] = []
+    now = [0.0]
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    with RequestQueueClient(
+        mock_server.make_credentials(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: now[0],
+    ) as client:
+        job = client.submit_and_wait(
+            ModelId("wan3.0-video"),
+            {"prompt": "Waves"},
+            poll_interval_seconds=1.0,
+            max_wait_seconds=30.0,
+        )
+    assert job.request_id == "req-rl-ok"
+    assert 4.0 in sleeps
+
+    # When 429 exhausts max_wait_seconds, raised GMIRateLimitError carries request_id
+    mock_server.add_json_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _r: (
+            200,
+            {"request_id": "req-rl-fail", "model": "wan3.0-video", "status": "queued"},
+        ),
+    )
+    mock_server.add_json_route(
+        "GET",
+        "/api/v1/ie/requestqueue/apikey/requests/req-rl-fail",
+        lambda _r: (429, {"Retry-After": "10"}, {"error": "still limited"}),
+    )
+    now2 = [0.0]
+
+    def fake_sleep2(dt: float) -> None:
+        now2[0] += dt
+
+    with (
+        RequestQueueClient(
+            mock_server.make_credentials(),
+            sleep_fn=fake_sleep2,
+            monotonic_fn=lambda: now2[0],
+        ) as client,
+        pytest.raises(GMIRateLimitError) as rl_exc,
+    ):
+        client.submit_and_wait(
+            ModelId("wan3.0-video"),
+            {"prompt": "Waves"},
+            poll_interval_seconds=2.0,
+            max_wait_seconds=3.0,
+        )
+    assert rl_exc.value.request_id == "req-rl-fail"
+    assert "req-rl-fail" in str(rl_exc.value)
+
+
+def test_get_request_rejects_path_traversal_and_encodes_valid_id(
+    mock_server: MockHttpServer,
+) -> None:
+    with RequestQueueClient(mock_server.make_credentials()) as client:
+        for bad_id in ("../../admin?x=1", "../secret", "a/b", "..", "."):
+            with pytest.raises(GMIValidationError):
+                client.get_request(RequestId(bad_id))
+        assert mock_server.recorded == []
+
+        mock_server.add_json_route(
+            "GET",
+            "/api/v1/ie/requestqueue/apikey/requests/req%3A42",
+            lambda _r: (
+                200,
+                {"request_id": "req:42", "model": "wan3.0-video", "status": "queued"},
+            ),
+        )
+        state = client.get_request(RequestId("req:42"))
+        assert state.request_id == RequestId("req:42")
 
 
 def test_two_step_upload_api_strips_auth_on_presigned_put(
@@ -189,7 +353,39 @@ def test_cross_origin_redirect_strips_authorization_header(
     assert models == (ModelId("seedream-5.0-lite"),)
 
 
-def test_download_bytes_never_sends_authorization(secondary_server: MockHttpServer) -> None:
+@pytest.mark.parametrize("redirect_code", [301, 302, 303])
+def test_post_redirect_301_302_303_rewrites_to_get_and_strips_body_headers(
+    mock_server: MockHttpServer,
+    redirect_code: int,
+) -> None:
+    mock_server.add_raw_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _req: (
+            redirect_code,
+            {"Location": f"{mock_server.base_url}/after-redirect"},
+            b"",
+        ),
+    )
+
+    def handle_get(req: RecordedRequest) -> tuple[int, dict[str, object]]:
+        assert req.method == "GET"
+        assert req.body == b""
+        assert "content-type" not in req.headers
+        assert "content-length" not in req.headers
+        return 200, {"request_id": "req-redir", "model": "wan3.0-video", "status": "queued"}
+
+    mock_server.add_json_route("GET", "/after-redirect", handle_get)
+
+    with RequestQueueClient(mock_server.make_credentials()) as client:
+        state = client.submit_request(ModelId("wan3.0-video"), {"prompt": "Test"})
+    assert state.request_id == RequestId("req-redir")
+
+
+def test_download_bytes_never_sends_authorization_and_streams_under_cap(
+    secondary_server: MockHttpServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def serve_artifact(req: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
         assert "authorization" not in req.headers
         assert "x-organization-id" not in req.headers
@@ -200,6 +396,61 @@ def test_download_bytes_never_sends_authorization(secondary_server: MockHttpServ
     with RequestQueueClient(creds) as client:
         data = client.download_bytes(f"{secondary_server.base_url}/artifacts/out.bin")
     assert data == b"artifact-bytes"
+
+    # Streaming cap enforcement: Content-Length rejected before reading body, and
+    # chunked streams without Content-Length abort mid-stream before full buffering.
+    monkeypatch.setattr(client_mod, "_MAX_DOWNLOAD_BYTES", 1024)
+    chunks_yielded = [0]
+
+    class OversizedStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            # Each raw chunk >= _DOWNLOAD_CHUNK_SIZE (64 KiB) so httpx delivers one
+            # chunk per iteration regardless of its internal chunk regrouping.
+            for _ in range(100):
+                chunks_yielded[0] += 1
+                yield b"x" * 65536
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/huge-cl":
+            return httpx.Response(
+                200, headers={"Content-Length": "999999"}, stream=OversizedStream()
+            )
+        return httpx.Response(200, stream=OversizedStream())
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(mock_handler), follow_redirects=False) as http,
+        RequestQueueClient(creds, http_client=http) as rq,
+    ):
+        with pytest.raises(GMIProtocolError, match="Content-Length"):
+            rq.download_bytes(f"{secondary_server.base_url}/huge-cl")
+        assert chunks_yielded[0] == 0
+
+        with pytest.raises(GMIProtocolError, match="safety limit"):
+            rq.download_bytes(f"{secondary_server.base_url}/huge-chunked")
+        # Aborted during the very first 64 KiB chunk (64 KiB > 1024 cap), never
+        # consuming the remaining 99 chunks (~6.4 MiB total).
+        assert chunks_yielded[0] == 1
+
+
+def test_network_error_raises_gmi_network_error_with_none_status_code(
+    mock_server: MockHttpServer,
+) -> None:
+    def raise_connect_error(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(raise_connect_error)) as http,
+        RequestQueueClient(
+            mock_server.make_credentials(),
+            http_client=http,
+            sleep_fn=lambda _: None,
+            max_idempotent_retries=0,
+        ) as rq,
+        pytest.raises(GMINetworkError) as exc_info,
+    ):
+        rq.list_models()
+    assert isinstance(exc_info.value, GMIApiError)
+    assert exc_info.value.status_code is None
 
 
 def test_retry_safety_post_never_retried_get_retried(mock_server: MockHttpServer) -> None:
@@ -235,9 +486,20 @@ def test_retry_safety_post_never_retried_get_retried(mock_server: MockHttpServer
     assert get_calls == 2
 
 
-def test_error_mapping_401_429_failed_cancelled_timeout_interrupt(
+def test_error_mapping_401_429_failed_cancelled_timeout_interrupt_and_nan_timing(
     mock_server: MockHttpServer,
 ) -> None:
+    # Non-finite timing rejected before any HTTP call
+    with RequestQueueClient(mock_server.make_credentials()) as client:
+        with pytest.raises(GMIValidationError, match="poll_interval_seconds"):
+            client.submit_and_wait(
+                ModelId("wan3.0-video"), {"prompt": "x"}, poll_interval_seconds=float("nan")
+            )
+        with pytest.raises(GMIValidationError, match="max_wait_seconds"):
+            client.submit_and_wait(
+                ModelId("wan3.0-video"), {"prompt": "x"}, max_wait_seconds=float("inf")
+            )
+
     # 401 -> GMIAuthError
     mock_server.add_json_route(
         "GET",

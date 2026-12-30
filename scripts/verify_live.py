@@ -5,7 +5,7 @@ Safety gates:
   - Refuses to make any network call unless --confirm-spend is passed explicitly.
   - Requires GMI_API_KEY in the environment (never reads committed keys).
   - Enforces a hard estimated budget cap via --max-usd (default: $1.50).
-  - Writes downloaded verification artifacts to /tmp/comfyui-gmicloud-live/ (outside repo).
+  - Writes downloaded verification artifacts to a system temp directory (outside repo).
 
 Usage:
   export GMI_API_KEY="your-key"
@@ -16,8 +16,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +29,11 @@ if str(_SRC_DIR) not in sys.path:
 
 from comfyui_gmicloud.client import LlmClient, RequestQueueClient  # noqa: E402
 from comfyui_gmicloud.credentials import resolve_credentials  # noqa: E402
-from comfyui_gmicloud.media import image_tensor_to_png_bytes, save_video_bytes  # noqa: E402
+from comfyui_gmicloud.media import (  # noqa: E402
+    image_tensor_to_png_bytes,
+    sanitize_filename_token,
+    save_video_bytes,
+)
 from comfyui_gmicloud.models import (  # noqa: E402
     DEFAULT_LLM_MODEL,
     DirectLlmTarget,
@@ -73,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-video",
         action="store_true",
-        help="Run only free model listing + LLM + Router + Image + TTS (~$0.06).",
+        help="Run only free model listing + LLM + Router + Image + TTS (~$0.07).",
     )
     parser.add_argument(
         "--include-veo",
@@ -83,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("/tmp/comfyui-gmicloud-live"),
+        default=Path(tempfile.gettempdir()) / "comfyui-gmicloud-live",
         help="Directory outside the repo for downloaded artifacts.",
     )
     return parser
@@ -99,8 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.max_usd <= 0:
-        print("REFUSED: --max-usd must be positive.", file=sys.stderr)
+    if not math.isfinite(args.max_usd) or args.max_usd <= 0:
+        print("REFUSED: --max-usd must be a finite positive number.", file=sys.stderr)
         return 2
 
     if not os.environ.get("GMI_API_KEY", "").strip():
@@ -110,7 +116,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    planned_spend = _EST_LLM_USD + _EST_IMAGE_USD + _EST_TTS_USD
+    # Account for both direct LLM and GMI Router calls plus image and TTS.
+    planned_spend = (2 * _EST_LLM_USD) + _EST_IMAGE_USD + _EST_TTS_USD
     if not args.skip_video:
         planned_spend += _EST_KLING_I2V_USD
         if args.include_veo:
@@ -172,7 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             client=rq,
         )
         png_bytes = image_tensor_to_png_bytes(img_res.images_np)
-        img_path = out_dir / f"image_{img_res.request_id}.png"
+        safe_img_id = sanitize_filename_token(str(img_res.request_id), fallback="image")
+        img_path = out_dir / f"image_{safe_img_id}.png"
         img_path.write_bytes(png_bytes)
         print(
             f"[3/6] Image OK: shape={img_res.images_np.shape} dtype={img_res.images_np.dtype} "

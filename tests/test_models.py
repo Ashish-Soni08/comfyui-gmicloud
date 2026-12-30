@@ -7,12 +7,20 @@ import pytest
 from comfyui_gmicloud.credentials import ModelId, PublicMediaUrl
 from comfyui_gmicloud.errors import GMIValidationError
 from comfyui_gmicloud.models import (
+    IMAGE_MODEL_CHOICES,
+    IMAGE_MODEL_REGISTRY,
+    IMAGE_TO_VIDEO_MODEL_CHOICES,
+    TEXT_TO_VIDEO_MODEL_CHOICES,
+    TTS_MODEL_CHOICES,
+    TTS_MODEL_REGISTRY,
+    VIDEO_MODEL_REGISTRY,
     DirectLlmTarget,
     ImageGenerationParams,
     ImageToVideoParams,
     RouterTarget,
     TextToSpeechParams,
     TextToVideoParams,
+    VideoGenerationParams,
     build_image_payload,
     build_image_to_video_payload,
     build_prompt_enhancer_target,
@@ -25,7 +33,21 @@ REF_URL_1 = PublicMediaUrl("https://storage.googleapis.com/gmi/frame1.png")
 REF_URL_2 = PublicMediaUrl("https://storage.googleapis.com/gmi/frame2.png")
 
 
-def test_image_payloads_per_family() -> None:
+def test_model_choices_are_derived_from_registries() -> None:
+    assert (*IMAGE_MODEL_REGISTRY, "custom") == IMAGE_MODEL_CHOICES
+    assert (*TTS_MODEL_REGISTRY, "custom") == TTS_MODEL_CHOICES
+    assert (
+        *(k for k, s in VIDEO_MODEL_REGISTRY.items() if s.supports_t2v),
+        "custom",
+    ) == TEXT_TO_VIDEO_MODEL_CHOICES
+    assert (
+        *(k for k, s in VIDEO_MODEL_REGISTRY.items() if s.supports_i2v),
+        "custom",
+    ) == IMAGE_TO_VIDEO_MODEL_CHOICES
+    assert set(IMAGE_MODEL_REGISTRY).issubset(set(IMAGE_MODEL_CHOICES))
+
+
+def test_image_payloads_per_family_and_seedream_batch_contracts() -> None:
     mid, payload = build_image_payload(
         ImageGenerationParams(
             prompt="Redwood cabin",
@@ -43,19 +65,65 @@ def test_image_payloads_per_family() -> None:
         "output_format": "png",
         "max_images": 2,
         "watermark": False,
+        "sequential_image_generation": "auto",
         "image": [str(REF_URL_1)],
     }
+
+    # Single-image Seedream omits sequential_image_generation
+    _, s5_single = build_image_payload(
+        ImageGenerationParams(
+            prompt="Redwood cabin",
+            model="seedream-5.0-lite",
+            aspect_or_size="1:1 (2048x2048)",
+            num_images=1,
+        )
+    )
+    assert "sequential_image_generation" not in s5_single
+
+    # Seedream 5.0 enforces 15 total images (refs + outputs)
+    fourteen_refs = tuple(
+        PublicMediaUrl(f"https://storage.googleapis.com/gmi/r{i}.png") for i in range(14)
+    )
+    with pytest.raises(GMIValidationError, match="<= 15"):
+        build_image_payload(
+            ImageGenerationParams(
+                prompt="Too many total images",
+                model="seedream-5.0-lite",
+                aspect_or_size="2K",
+                num_images=2,
+            ),
+            reference_image_urls=fourteen_refs,
+        )
+
+    # Seedream 5.0 rejects presets below 3,686,400 pixels pre-flight
+    for small_preset in (
+        "1:1 (1024x1024)",
+        "16:9 (1920x1080)",
+        "9:16 (1080x1920)",
+        "4:5 (1664x2080)",
+        "3:2 (1536x1024)",
+    ):
+        with pytest.raises(GMIValidationError, match="3,686,400"):
+            build_image_payload(
+                ImageGenerationParams(
+                    prompt="Small",
+                    model="seedream-5.0-lite",
+                    aspect_or_size=small_preset,
+                )
+            )
 
     _, s4 = build_image_payload(
         ImageGenerationParams(
             prompt="Alpine lake",
             model="seedream-4-0-250828",
             aspect_or_size="2K",
+            num_images=2,
             seed=42,
         )
     )
     assert s4["size"] == "2K"
     assert s4["seed"] == 42
+    assert s4["sequential_image_generation"] == "auto"
 
     _, gpt = build_image_payload(
         ImageGenerationParams(
@@ -73,6 +141,15 @@ def test_image_payloads_per_family() -> None:
         "output_format": "png",
         "n": 2,
     }
+
+    # GPT-Image 2 must reject 2K/3K instead of silently downgrading to 1024x1024
+    for bad_size in ("2K", "3K"):
+        with pytest.raises(GMIValidationError, match=bad_size):
+            build_image_payload(
+                ImageGenerationParams(
+                    prompt="Studio", model="gpt-image-2-generate", aspect_or_size=bad_size
+                )
+            )
 
     with pytest.raises(GMIValidationError, match="gpt-image-2-edit"):
         build_image_payload(
@@ -94,8 +171,22 @@ def test_image_payloads_per_family() -> None:
         "image": [str(REF_URL_1)],
     }
 
+    # No silent fabrication on mismatched or invalid aspect_or_size
+    with pytest.raises(GMIValidationError):
+        build_image_payload(
+            ImageGenerationParams(
+                prompt="Bad size", model="seedream-5.0-lite", aspect_or_size="16:9"
+            )
+        )
+    with pytest.raises(GMIValidationError):
+        build_image_payload(
+            ImageGenerationParams(
+                prompt="Bad aspect", model="gemini-2.5-flash-image", aspect_or_size="2048x2048"
+            )
+        )
 
-def test_veo31_camelcase_and_lite_4k_rejection() -> None:
+
+def test_veo31_camelcase_lite_4k_and_t2v_adaptive_rejection() -> None:
     mid, t2v = build_text_to_video_payload(
         TextToVideoParams(
             prompt="Ocean waves at sunrise",
@@ -119,22 +210,36 @@ def test_veo31_camelcase_and_lite_4k_rejection() -> None:
         "seed": 7,
     }
 
+    # Veo 3.1 T2V must reject 'adaptive' instead of silently rewriting to '16:9'
+    with pytest.raises(GMIValidationError, match="aspect_ratio"):
+        build_text_to_video_payload(
+            VideoGenerationParams(
+                prompt="Ocean waves",
+                model="veo-3.1-fast-generate-001",
+                aspect_ratio="adaptive",
+                resolution="720p",
+                duration_seconds=6,
+            )
+        )
+
+    # Veo 3.1 I2V accepts 'adaptive' (omits aspectRatio) and 4k on full model
     _, i2v = build_image_to_video_payload(
         ImageToVideoParams(
             prompt="Camera pulls back smoothly",
             model="veo-3.1-generate-001",
-            aspect_ratio="16:9",
+            aspect_ratio="adaptive",
             resolution="4k",
             duration_seconds=6,
         ),
         first_frame_url=REF_URL_1,
         last_frame_url=REF_URL_2,
     )
+    assert "aspectRatio" not in i2v
     assert i2v["image"] == str(REF_URL_1)
     assert i2v["lastFrame"] == str(REF_URL_2)
     assert i2v["resolution"] == "4k"
 
-    with pytest.raises(GMIValidationError, match="4k"):
+    with pytest.raises(GMIValidationError, match="720p, 1080p"):
         build_text_to_video_payload(
             TextToVideoParams(
                 prompt="Test",
@@ -162,7 +267,6 @@ def test_kling_turbo_and_kling_v3_quirks() -> None:
         "aspect_ratio": "9:16",
     }
 
-    # Kling 3.0 Turbo I2V uses first_frame (not image) and allows empty prompt
     _, turbo_i2v = build_image_to_video_payload(
         ImageToVideoParams(
             prompt="",
@@ -185,7 +289,6 @@ def test_kling_turbo_and_kling_v3_quirks() -> None:
             last_frame_url=REF_URL_2,
         )
 
-    # Kling v3 maps resolution -> mode (std/pro/4k), sound on/off, and I2V uses image + image_tail
     _, kv3_i2v = build_image_to_video_payload(
         ImageToVideoParams(
             prompt="Wind rustles leaves",
@@ -209,7 +312,7 @@ def test_kling_turbo_and_kling_v3_quirks() -> None:
     }
 
 
-def test_wan3_uppercase_p_and_wan26_asterisk_size() -> None:
+def test_wan3_uppercase_p_and_wan26_asterisk_sizes() -> None:
     _, wan3 = build_image_to_video_payload(
         ImageToVideoParams(
             prompt="Slow dolly through misty forest",
@@ -243,8 +346,38 @@ def test_wan3_uppercase_p_and_wan26_asterisk_size() -> None:
     assert wan26["duration"] == 10
     assert wan26["audio"] is True
 
+    # Documented 4:3 and 3:4 1080p sizes
+    _, wan26_43 = build_text_to_video_payload(
+        TextToVideoParams(
+            prompt="Desert",
+            model="wan2.6-t2v",
+            aspect_ratio="4:3",
+            resolution="1080p",
+            duration_seconds=5,
+        )
+    )
+    _, wan26_34 = build_text_to_video_payload(
+        TextToVideoParams(
+            prompt="Desert",
+            model="wan2.6-t2v",
+            aspect_ratio="3:4",
+            resolution="1080p",
+            duration_seconds=5,
+        )
+    )
+    assert wan26_43["size"] == "1632*1248"
+    assert wan26_34["size"] == "1248*1632"
 
-def test_tts_adapters_including_chatterbox_quirk() -> None:
+
+def test_tts_adapters_default_voices_and_strict_validation() -> None:
+    # Default voice_id="" resolves cleanly per family
+    assert TextToSpeechParams(text="Hi").voice_id == ""
+
+    _, inworld_default = build_tts_payload(
+        TextToSpeechParams(text="Hello world", model="inworld-tts-2")
+    )
+    assert inworld_default["voice_id"] == "Dennis"
+
     _, inworld = build_tts_payload(
         TextToSpeechParams(
             text="Hello world",
@@ -263,14 +396,33 @@ def test_tts_adapters_including_chatterbox_quirk() -> None:
         "speaking_rate": 1.15,
     }
 
+    # MiniMax rejects unsupported audio_format='wav' and sample_rate=48000 (no silent coercion)
+    with pytest.raises(GMIValidationError, match="mp3"):
+        build_tts_payload(
+            TextToSpeechParams(
+                text="Calm narration",
+                model="minimax-tts-speech-2.8-hd",
+                audio_format="wav",
+                sample_rate=32000,
+            )
+        )
+    with pytest.raises(GMIValidationError, match="sample_rate"):
+        build_tts_payload(
+            TextToSpeechParams(
+                text="Calm narration",
+                model="minimax-tts-speech-2.8-hd",
+                audio_format="mp3",
+                sample_rate=48000,
+            )
+        )
+
     _, minimax = build_tts_payload(
         TextToSpeechParams(
             text="Calm narration",
             model="minimax-tts-speech-2.8-hd",
-            voice_id="",
             emotion="calm",
-            audio_format="wav",
-            sample_rate=48000,
+            audio_format="mp3",
+            sample_rate=32000,
         )
     )
     assert minimax == {
@@ -282,6 +434,19 @@ def test_tts_adapters_including_chatterbox_quirk() -> None:
         "audio_sample_rate": "32000",
         "channel": "2",
     }
+
+    # Chatterbox requires explicit voice_uuid and rejects unsupported 'flac'
+    with pytest.raises(GMIValidationError, match="voice_uuid"):
+        build_tts_payload(TextToSpeechParams(text="Speak", model="Chatterbox-tts"))
+    with pytest.raises(GMIValidationError, match="wav"):
+        build_tts_payload(
+            TextToSpeechParams(
+                text="Speak",
+                model="Chatterbox-tts",
+                voice_id="uuid-1234",
+                audio_format="flac",
+            )
+        )
 
     _, chatterbox = build_tts_payload(
         TextToSpeechParams(

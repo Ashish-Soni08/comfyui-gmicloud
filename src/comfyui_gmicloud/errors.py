@@ -32,19 +32,21 @@ class GMIRateLimitError(GMIError):
         message: str,
         *,
         retry_after_seconds: float | None = None,
+        request_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+        self.request_id = request_id
 
 
 class GMIApiError(GMIError):
-    """Raised for non-2xx HTTP responses from GMI Cloud APIs."""
+    """Raised for non-2xx HTTP responses or transport failures from GMI Cloud APIs."""
 
     def __init__(
         self,
         message: str,
         *,
-        status_code: int,
+        status_code: int | None = None,
         request_id: str | None = None,
         body_excerpt: str = "",
     ) -> None:
@@ -52,6 +54,24 @@ class GMIApiError(GMIError):
         self.status_code = status_code
         self.request_id = request_id
         self.body_excerpt = body_excerpt
+
+
+class GMINetworkError(GMIApiError):
+    """Raised when an HTTP transport or network failure occurs before receiving a response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        body_excerpt: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=None,
+            request_id=request_id,
+            body_excerpt=body_excerpt,
+        )
 
 
 class GMIJobFailedError(GMIError):

@@ -68,7 +68,7 @@ def test_decode_failed_and_cancelled() -> None:
     assert isinstance(cancelled, CancelledJob)
 
 
-def test_decode_malformed_job_raises_protocol_error() -> None:
+def test_decode_malformed_job_and_unsafe_request_id_raises_protocol_error() -> None:
     with pytest.raises(GMIProtocolError):
         decode_job_state(["not-a-dict"])
     with pytest.raises(GMIProtocolError):
@@ -77,6 +77,9 @@ def test_decode_malformed_job_raises_protocol_error() -> None:
         decode_job_state({"request_id": "r1", "model": "x", "status": "mystery"})
     with pytest.raises(GMIProtocolError):
         decode_job_state({"request_id": "r1", "model": "x", "status": "success", "outcome": "bad"})
+    for bad_id in ("../../admin?x=1", "../secret", "a/b", "..", "."):
+        with pytest.raises(GMIProtocolError, match="request_id"):
+            decode_job_state({"request_id": bad_id, "model": "x", "status": "queued"})
 
 
 @pytest.mark.parametrize(
@@ -118,6 +121,18 @@ def test_extract_media_urls_all_documented_shapes(
     expected: tuple[PublicMediaUrl, ...],
 ) -> None:
     assert extract_media_urls(outcome) == expected
+
+
+def test_extract_media_urls_expected_type_prefers_primary_artifact_over_thumbnail() -> None:
+    outcome = {
+        "media": [
+            {"type": "image", "url": "https://cdn.example.com/thumb.png"},
+            {"type": "video", "url": "https://cdn.example.com/clip.mp4"},
+        ]
+    }
+    assert extract_media_urls(outcome, expected_type="video") == (
+        PublicMediaUrl("https://cdn.example.com/clip.mp4"),
+    )
 
 
 def test_extract_media_urls_rejects_empty_or_insecure() -> None:
@@ -165,6 +180,10 @@ def test_decode_chat_and_autoroute_and_models() -> None:
     assert routed.model == ModelId("deepseek-ai/DeepSeek-V3-0324")
     assert routed.selected_mode == "balanced"
     assert routed.recommendation_id == "rec-9"
+
+    # Missing model in autoroute must fail with GMIProtocolError rather than fabricating a name.
+    with pytest.raises(GMIProtocolError, match="model"):
+        decode_autoroute_response({"message": {"role": "assistant", "content": "No model"}})
 
     rq_models = decode_request_queue_models(
         {"model_ids": ["veo-3.1-fast-generate-001", "wan3.0-video"]}

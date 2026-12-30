@@ -3,58 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from comfyui_gmicloud.client import RouterMode
 from comfyui_gmicloud.credentials import ModelId, PublicMediaUrl
 from comfyui_gmicloud.errors import GMIValidationError
-
-IMAGE_MODEL_CHOICES: tuple[str, ...] = (
-    "seedream-5.0-lite",
-    "seedream-5.0-pro",
-    "seedream-4-0-250828",
-    "gpt-image-2-generate",
-    "gemini-2.5-flash-image",
-    "gemini-3-pro-image",
-    "gemini-3.1-flash-image",
-    "custom",
-)
-
-TEXT_TO_VIDEO_MODEL_CHOICES: tuple[str, ...] = (
-    "veo-3.1-fast-generate-001",
-    "veo-3.1-generate-001",
-    "veo-3.1-lite-generate-001",
-    "kling-3.0-turbo-t2v",
-    "kling-v3-text-to-video",
-    "wan3.0-video",
-    "wan3.0-video-prime",
-    "wan2.6-t2v",
-    "custom",
-)
-
-IMAGE_TO_VIDEO_MODEL_CHOICES: tuple[str, ...] = (
-    "veo-3.1-fast-generate-001",
-    "veo-3.1-generate-001",
-    "veo-3.1-lite-generate-001",
-    "kling-3.0-turbo-i2v",
-    "kling-v3-image-to-video",
-    "wan3.0-video",
-    "wan3.0-video-prime",
-    "custom",
-)
-
-TTS_MODEL_CHOICES: tuple[str, ...] = (
-    "inworld-tts-2",
-    "inworld-tts-2-flash",
-    "minimax-tts-speech-2.8-hd",
-    "minimax-tts-speech-2.8-turbo",
-    "minimax-tts-speech-2.6-hd",
-    "minimax-tts-speech-2.6-turbo",
-    "Chatterbox-tts",
-    "custom",
-)
 
 ASPECT_OR_SIZE_CHOICES: tuple[str, ...] = (
     "1:1 (1024x1024)",
@@ -68,7 +25,6 @@ ASPECT_OR_SIZE_CHOICES: tuple[str, ...] = (
     "2K",
     "3K",
 )
-
 IMAGE_QUALITY_CHOICES: tuple[str, ...] = ("medium", "low", "high")
 T2V_ASPECT_RATIO_CHOICES: tuple[str, ...] = ("16:9", "9:16", "1:1", "4:3", "3:4")
 I2V_ASPECT_RATIO_CHOICES: tuple[str, ...] = ("adaptive", "16:9", "9:16", "1:1")
@@ -97,7 +53,6 @@ ROUTING_MODE_CHOICES: tuple[str, ...] = (
     "gmi_router_quality",
     "gmi_router_cost",
 )
-
 DEFAULT_LLM_MODEL = "deepseek-ai/DeepSeek-V3-0324"
 
 PROMPT_PRESET_SYSTEM_PROMPTS: Mapping[str, str] = {
@@ -139,18 +94,12 @@ _ASPECT_SIZE_TABLE: Mapping[str, tuple[str, str]] = {
     "3K": ("3K", "1:1"),
 }
 
-_KLING_V3_MODE_MAP: Mapping[str, str] = {
-    "720p": "std",
-    "1080p": "pro",
-    "4k": "4k",
-}
-
-_WAN3_RESOLUTION_MAP: Mapping[str, str] = {
-    "480p": "480P",
-    "720p": "720P",
-    "1080p": "1080P",
-}
-
+_WXH_RE = re.compile(r"^([1-9]\d*)x([1-9]\d*)$")
+_ASPECT_RE = re.compile(r"^([1-9]\d*):([1-9]\d*)$")
+_SEEDREAM5_MIN_PIXELS = 3_686_400
+_SEEDREAM5_MAX_PIXELS = 10_404_496
+_KLING_V3_MODE_MAP: Mapping[str, str] = {"720p": "std", "1080p": "pro", "4k": "4k"}
+_WAN3_RESOLUTION_MAP: Mapping[str, str] = {"480p": "480P", "720p": "720P", "1080p": "1080P"}
 _WAN26_SIZE_MAP: Mapping[tuple[str, str], str] = {
     ("16:9", "1080p"): "1920*1080",
     ("16:9", "720p"): "1280*720",
@@ -158,10 +107,11 @@ _WAN26_SIZE_MAP: Mapping[tuple[str, str], str] = {
     ("9:16", "720p"): "720*1280",
     ("1:1", "1080p"): "1440*1440",
     ("1:1", "720p"): "960*960",
+    ("4:3", "1080p"): "1632*1248",
     ("4:3", "720p"): "1088*832",
+    ("3:4", "1080p"): "1248*1632",
     ("3:4", "720p"): "832*1088",
 }
-
 _MINIMAX_SUPPORTED_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 32000, 44100})
 
 
@@ -203,16 +153,46 @@ def _require_non_empty_text(value: str, *, field_name: str) -> str:
     return cleaned
 
 
-def _parse_aspect_or_size(aspect_or_size: str) -> tuple[str, str]:
+def _require_positive_finite(value: int | float, *, field_name: str) -> None:
+    if isinstance(value, bool) or not math.isfinite(float(value)) or value <= 0:
+        raise GMIValidationError(f"{field_name} must be a finite positive number.")
+
+
+def _parse_aspect_or_size(aspect_or_size: str) -> tuple[str | None, str | None]:
     mapped = _ASPECT_SIZE_TABLE.get(aspect_or_size)
     if mapped is not None:
         return mapped
     cleaned = aspect_or_size.strip()
     if not cleaned:
         raise GMIValidationError("aspect_or_size must not be empty.")
-    if ":" in cleaned and "x" not in cleaned:
-        return ("1024x1024", cleaned)
-    return (cleaned, "1:1")
+    if _WXH_RE.fullmatch(cleaned) or cleaned in ("2K", "3K"):
+        return (cleaned, None)
+    if _ASPECT_RE.fullmatch(cleaned):
+        return (None, cleaned)
+    raise GMIValidationError(
+        f"Unsupported aspect_or_size {aspect_or_size!r}. Use a preset choice, "
+        "'WxH' (e.g. '2048x2048'), '2K'/'3K', or 'W:H' (e.g. '16:9')."
+    )
+
+
+def _require_size(aspect_or_size: str, *, model_id: ModelId) -> str:
+    size, _ = _parse_aspect_or_size(aspect_or_size)
+    if size is None:
+        raise GMIValidationError(
+            f"{model_id} requires an explicit pixel size (e.g. '1:1 (2048x2048)'), "
+            f"not bare aspect ratio {aspect_or_size!r}."
+        )
+    return size
+
+
+def _require_aspect_ratio(aspect_or_size: str, *, model_id: ModelId) -> str:
+    _, aspect_ratio = _parse_aspect_or_size(aspect_or_size)
+    if aspect_ratio is None:
+        raise GMIValidationError(
+            f"{model_id} requires an aspect ratio (e.g. '4:5' or a preset choice), "
+            f"not bare size {aspect_or_size!r}."
+        )
+    return aspect_ratio
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,8 +210,10 @@ class ImageGenerationParams:
 
 
 @dataclass(frozen=True, slots=True)
-class TextToVideoParams:
-    prompt: str
+class VideoGenerationParams:
+    """Unified parameter object for both Text-to-Video and Image-to-Video generation."""
+
+    prompt: str = ""
     model: str = "veo-3.1-fast-generate-001"
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
@@ -246,26 +228,20 @@ class TextToVideoParams:
 
 
 @dataclass(frozen=True, slots=True)
-class ImageToVideoParams:
-    prompt: str = ""
-    model: str = "veo-3.1-fast-generate-001"
+class TextToVideoParams(VideoGenerationParams):
+    aspect_ratio: str = "16:9"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageToVideoParams(VideoGenerationParams):
     aspect_ratio: str = "adaptive"
-    resolution: str = "720p"
-    duration_seconds: int = 6
-    negative_prompt: str = ""
-    generate_audio: bool = True
-    seed: int = -1
-    custom_model_id: str = ""
-    extra_params_json: str = "{}"
-    poll_interval_seconds: float = 3.0
-    max_wait_seconds: int = 600
 
 
 @dataclass(frozen=True, slots=True)
 class TextToSpeechParams:
     text: str
     model: str = "inworld-tts-2"
-    voice_id: str = "Dennis"
+    voice_id: str = ""
     speaking_rate: float = 1.0
     emotion: str = "auto"
     audio_format: str = "wav"
@@ -300,27 +276,39 @@ class PromptEnhancerParams:
     max_tokens: int = 512
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedRequest:
+    """Validated request skeleton built once before uploading local media artifacts."""
+
+    model_id: ModelId
+    base_payload: dict[str, Any]
+    extra_params: dict[str, Any]
+    first_frame_key: str = "image"
+    last_frame_key: str | None = None
+
+
 def build_prompt_enhancer_target(routing_mode: str, model: str) -> PromptEnhancerTarget:
     """Parse widget routing_mode + model into a validated discriminated union target."""
     if routing_mode == "direct_model":
-        cleaned_model = _require_non_empty_text(model, field_name="model")
-        return DirectLlmTarget(kind="direct", model=ModelId(cleaned_model))
-    if routing_mode == "gmi_router_balanced":
-        return RouterTarget(kind="router", mode="balanced")
-    if routing_mode == "gmi_router_quality":
-        return RouterTarget(kind="router", mode="quality")
-    if routing_mode == "gmi_router_cost":
-        return RouterTarget(kind="router", mode="cost")
+        return DirectLlmTarget(
+            kind="direct",
+            model=ModelId(_require_non_empty_text(model, field_name="model")),
+        )
+    router_modes: Mapping[str, RouterMode] = {
+        "gmi_router_balanced": "balanced",
+        "gmi_router_quality": "quality",
+        "gmi_router_cost": "cost",
+    }
+    mode = router_modes.get(routing_mode)
+    if mode is not None:
+        return RouterTarget(kind="router", mode=mode)
     raise GMIValidationError(f"Unsupported routing_mode: {routing_mode!r}")
 
 
 def resolve_system_prompt(preset: str, custom_system_prompt: str = "") -> str:
     """Resolve the system prompt for a preset or custom_system_prompt."""
     if preset == "custom_system_prompt":
-        return _require_non_empty_text(
-            custom_system_prompt,
-            field_name="system_prompt",
-        )
+        return _require_non_empty_text(custom_system_prompt, field_name="system_prompt")
     resolved = PROMPT_PRESET_SYSTEM_PROMPTS.get(preset)
     if resolved is None:
         raise GMIValidationError(f"Unsupported prompt enhancer preset: {preset!r}")
@@ -329,58 +317,74 @@ def resolve_system_prompt(preset: str, custom_system_prompt: str = "") -> str:
 
 # --- Image payload adapters ---
 
-ImageAdapter = Callable[
-    [ModelId, ImageGenerationParams, Sequence[PublicMediaUrl]],
-    dict[str, Any],
-]
+
+@dataclass(frozen=True, slots=True)
+class ImageModelSpec:
+    adapter: ImageAdapter
+    max_ref_images: int | None = None
+    max_total_images: int | None = None
+    min_pixel_area: int | None = None
+    max_pixel_area: int | None = None
+    include_seed: bool = False
+    include_output_format: bool = True
 
 
-def _seedream5_image_adapter(
-    model_id: ModelId,
-    params: ImageGenerationParams,
-    ref_urls: Sequence[PublicMediaUrl],
+ImageAdapter = Callable[[ImageModelSpec, ModelId, ImageGenerationParams, int], dict[str, Any]]
+
+
+def _validate_pixel_area(spec: ImageModelSpec, model_id: ModelId, size: str) -> None:
+    if spec.min_pixel_area is None and spec.max_pixel_area is None:
+        return
+    match = _WXH_RE.fullmatch(size)
+    if match is None:
+        return
+    area = int(match.group(1)) * int(match.group(2))
+    if spec.min_pixel_area is not None and area < spec.min_pixel_area:
+        raise GMIValidationError(
+            f"{model_id} requires at least {spec.min_pixel_area:,} pixels (WxH), "
+            f"got {size} ({area:,} pixels). Choose '1:1 (2048x2048)', '16:9 (2560x1440)', "
+            "'9:16 (1440x2560)', '2K', or '3K'."
+        )
+    if spec.max_pixel_area is not None and area > spec.max_pixel_area:
+        raise GMIValidationError(
+            f"{model_id} supports at most {spec.max_pixel_area:,} pixels (WxH), "
+            f"got {size} ({area:,} pixels)."
+        )
+
+
+def _seedream_image_adapter(
+    spec: ImageModelSpec, model_id: ModelId, params: ImageGenerationParams, num_refs: int
 ) -> dict[str, Any]:
-    if len(ref_urls) > 14:
-        raise GMIValidationError(f"{model_id} supports at most 14 reference images.")
-    size, _ = _parse_aspect_or_size(params.aspect_or_size)
+    if spec.max_ref_images is not None and num_refs > spec.max_ref_images:
+        raise GMIValidationError(
+            f"{model_id} supports at most {spec.max_ref_images} reference images."
+        )
+    if spec.max_total_images is not None and num_refs + params.num_images > spec.max_total_images:
+        raise GMIValidationError(
+            f"{model_id} requires reference_images ({num_refs}) + num_images "
+            f"({params.num_images}) <= {spec.max_total_images}."
+        )
+    size = _require_size(params.aspect_or_size, model_id=model_id)
+    _validate_pixel_area(spec, model_id, size)
     payload: dict[str, Any] = {
         "prompt": _require_non_empty_text(params.prompt, field_name="prompt"),
         "size": size,
-        "output_format": "png",
         "max_images": params.num_images,
         "watermark": params.watermark,
     }
-    if ref_urls:
-        payload["image"] = [str(u) for u in ref_urls]
-    return payload
-
-
-def _seedream4_image_adapter(
-    model_id: ModelId,
-    params: ImageGenerationParams,
-    ref_urls: Sequence[PublicMediaUrl],
-) -> dict[str, Any]:
-    if len(ref_urls) > 10:
-        raise GMIValidationError(f"{model_id} supports at most 10 reference images.")
-    size, _ = _parse_aspect_or_size(params.aspect_or_size)
-    payload: dict[str, Any] = {
-        "prompt": _require_non_empty_text(params.prompt, field_name="prompt"),
-        "size": size,
-        "max_images": params.num_images,
-        "seed": params.seed,
-        "watermark": params.watermark,
-    }
-    if ref_urls:
-        payload["image"] = [str(u) for u in ref_urls]
+    if spec.include_output_format:
+        payload["output_format"] = "png"
+    if spec.include_seed:
+        payload["seed"] = params.seed
+    if params.num_images > 1:
+        payload["sequential_image_generation"] = "auto"
     return payload
 
 
 def _gpt_image2_adapter(
-    model_id: ModelId,
-    params: ImageGenerationParams,
-    ref_urls: Sequence[PublicMediaUrl],
+    _spec: ImageModelSpec, model_id: ModelId, params: ImageGenerationParams, num_refs: int
 ) -> dict[str, Any]:
-    if ref_urls:
+    if num_refs > 0:
         raise GMIValidationError(
             f"{model_id} is text-only and does not accept reference images. "
             "Use model='custom' with custom_model_id='gpt-image-2-edit' for image edits."
@@ -389,9 +393,12 @@ def _gpt_image2_adapter(
         raise GMIValidationError(
             f"{model_id} quality must be one of {IMAGE_QUALITY_CHOICES}, got {params.quality!r}."
         )
-    size, _ = _parse_aspect_or_size(params.aspect_or_size)
+    size = _require_size(params.aspect_or_size, model_id=model_id)
     if size in ("2K", "3K"):
-        size = "1024x1024"
+        raise GMIValidationError(
+            f"{model_id} does not support {size!r}; select an explicit WxH size such as "
+            "'1:1 (1024x1024)' or '3:2 (1536x1024)'."
+        )
     return {
         "prompt": _require_non_empty_text(params.prompt, field_name="prompt"),
         "size": size,
@@ -402,440 +409,415 @@ def _gpt_image2_adapter(
 
 
 def _gemini_image_adapter(
-    model_id: ModelId,
-    params: ImageGenerationParams,
-    ref_urls: Sequence[PublicMediaUrl],
+    spec: ImageModelSpec, model_id: ModelId, params: ImageGenerationParams, num_refs: int
 ) -> dict[str, Any]:
-    if len(ref_urls) > 3:
-        raise GMIValidationError(f"{model_id} supports at most 3 reference images.")
-    _, aspect_ratio = _parse_aspect_or_size(params.aspect_or_size)
-    payload: dict[str, Any] = {
+    if spec.max_ref_images is not None and num_refs > spec.max_ref_images:
+        raise GMIValidationError(
+            f"{model_id} supports at most {spec.max_ref_images} reference images."
+        )
+    return {
         "prompt": _require_non_empty_text(params.prompt, field_name="prompt"),
-        "aspect_ratio": aspect_ratio,
+        "aspect_ratio": _require_aspect_ratio(params.aspect_or_size, model_id=model_id),
     }
-    if ref_urls:
-        payload["image"] = [str(u) for u in ref_urls]
-    return payload
 
 
 def _passthrough_image_adapter(
-    _model_id: ModelId,
-    params: ImageGenerationParams,
-    ref_urls: Sequence[PublicMediaUrl],
+    _spec: ImageModelSpec, _model_id: ModelId, params: ImageGenerationParams, _num_refs: int
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "prompt": _require_non_empty_text(params.prompt, field_name="prompt"),
-    }
-    if ref_urls:
-        payload["image"] = [str(u) for u in ref_urls]
-    return payload
+    return {"prompt": _require_non_empty_text(params.prompt, field_name="prompt")}
 
 
-@dataclass(frozen=True, slots=True)
-class ImageModelSpec:
-    model_id: str
-    adapter: ImageAdapter
-
+_SEEDREAM5_SPEC = ImageModelSpec(
+    adapter=_seedream_image_adapter,
+    max_ref_images=14,
+    max_total_images=15,
+    min_pixel_area=_SEEDREAM5_MIN_PIXELS,
+    max_pixel_area=_SEEDREAM5_MAX_PIXELS,
+    include_output_format=True,
+)
+_SEEDREAM4_SPEC = ImageModelSpec(
+    adapter=_seedream_image_adapter,
+    max_ref_images=10,
+    max_total_images=15,
+    include_seed=True,
+    include_output_format=False,
+)
+_GEMINI_IMAGE_SPEC = ImageModelSpec(adapter=_gemini_image_adapter, max_ref_images=3)
+_PASSTHROUGH_IMAGE_SPEC = ImageModelSpec(adapter=_passthrough_image_adapter)
 
 IMAGE_MODEL_REGISTRY: Mapping[str, ImageModelSpec] = {
-    "seedream-5.0-lite": ImageModelSpec("seedream-5.0-lite", _seedream5_image_adapter),
-    "seedream-5.0-pro": ImageModelSpec("seedream-5.0-pro", _seedream5_image_adapter),
-    "seedream-4-0-250828": ImageModelSpec("seedream-4-0-250828", _seedream4_image_adapter),
-    "gpt-image-2-generate": ImageModelSpec("gpt-image-2-generate", _gpt_image2_adapter),
-    "gemini-2.5-flash-image": ImageModelSpec("gemini-2.5-flash-image", _gemini_image_adapter),
-    "gemini-3-pro-image": ImageModelSpec("gemini-3-pro-image", _gemini_image_adapter),
-    "gemini-3.1-flash-image": ImageModelSpec("gemini-3.1-flash-image", _gemini_image_adapter),
+    "seedream-5.0-lite": _SEEDREAM5_SPEC,
+    "seedream-5.0-pro": _SEEDREAM5_SPEC,
+    "seedream-4-0-250828": _SEEDREAM4_SPEC,
+    "gpt-image-2-generate": ImageModelSpec(adapter=_gpt_image2_adapter, max_ref_images=0),
+    "gemini-2.5-flash-image": _GEMINI_IMAGE_SPEC,
+    "gemini-3-pro-image": _GEMINI_IMAGE_SPEC,
+    "gemini-3.1-flash-image": _GEMINI_IMAGE_SPEC,
 }
+IMAGE_MODEL_CHOICES: tuple[str, ...] = (*IMAGE_MODEL_REGISTRY, "custom")
+
+
+def prepare_image_request(
+    params: ImageGenerationParams, *, num_reference_images: int = 0
+) -> PreparedRequest:
+    """Validate all image params and build the base payload once before any uploads."""
+    if not 1 <= params.num_images <= 4:
+        raise GMIValidationError("num_images must be between 1 and 4.")
+    _require_positive_finite(params.max_wait_seconds, field_name="max_wait_seconds")
+    model_id = resolve_model_id(params.model, params.custom_model_id)
+    extra = parse_extra_params_json(params.extra_params_json)
+    spec = IMAGE_MODEL_REGISTRY.get(str(model_id), _PASSTHROUGH_IMAGE_SPEC)
+    base_payload = spec.adapter(spec, model_id, params, num_reference_images)
+    return PreparedRequest(model_id=model_id, base_payload=base_payload, extra_params=extra)
+
+
+def finalize_image_request(
+    prepared: PreparedRequest, *, reference_image_urls: Sequence[PublicMediaUrl] = ()
+) -> tuple[ModelId, dict[str, Any]]:
+    """Attach uploaded reference URLs and merge extra_params_json onto a prepared image request."""
+    payload = dict(prepared.base_payload)
+    if reference_image_urls:
+        payload["image"] = [str(u) for u in reference_image_urls]
+    payload.update(prepared.extra_params)
+    return prepared.model_id, payload
 
 
 def build_image_payload(
-    params: ImageGenerationParams,
-    *,
-    reference_image_urls: Sequence[PublicMediaUrl] = (),
+    params: ImageGenerationParams, *, reference_image_urls: Sequence[PublicMediaUrl] = ()
 ) -> tuple[ModelId, dict[str, Any]]:
     """Build (model_id, payload) for a GMI Cloud Image Generation request."""
-    if not 1 <= params.num_images <= 4:
-        raise GMIValidationError("num_images must be between 1 and 4.")
-    model_id = resolve_model_id(params.model, params.custom_model_id)
-    extra = parse_extra_params_json(params.extra_params_json)
-
-    spec = IMAGE_MODEL_REGISTRY.get(str(model_id))
-    adapter = spec.adapter if spec is not None else _passthrough_image_adapter
-    payload = adapter(model_id, params, reference_image_urls)
-    payload.update(extra)
-    return model_id, payload
+    prepared = prepare_image_request(params, num_reference_images=len(reference_image_urls))
+    return finalize_image_request(prepared, reference_image_urls=reference_image_urls)
 
 
 # --- Video payload adapters ---
 
-VideoAdapter = Callable[
-    [
-        ModelId,
-        str,
-        str,
-        str,
-        int,
-        str,
-        bool,
-        int,
-        PublicMediaUrl | None,
-        PublicMediaUrl | None,
-    ],
-    dict[str, Any],
-]
+VideoMode = Literal["t2v", "i2v"]
 
 
-def _veo31_video_adapter(
-    model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    cleaned_prompt = _require_non_empty_text(prompt, field_name="prompt")
-    if duration_seconds not in (4, 6, 8):
-        raise GMIValidationError(
-            f"{model_id} supports duration_seconds of 4, 6, or 8 (got {duration_seconds})."
-        )
-    if resolution == "4k" and str(model_id) == "veo-3.1-lite-generate-001":
-        raise GMIValidationError(
-            "veo-3.1-lite-generate-001 does not support 4k resolution; use 720p or 1080p."
-        )
-    if resolution not in ("720p", "1080p", "4k"):
-        raise GMIValidationError(
-            f"{model_id} supports resolutions 720p, 1080p, or 4k (got {resolution!r})."
-        )
-    if aspect_ratio not in ("16:9", "9:16", "adaptive"):
-        raise GMIValidationError(
-            f"{model_id} supports aspect_ratio 16:9 or 9:16 (got {aspect_ratio!r})."
-        )
-
-    payload: dict[str, Any] = {
-        "prompt": cleaned_prompt,
-        "durationSeconds": duration_seconds,
-        "resolution": resolution,
-        "generateAudio": generate_audio,
-    }
-    if aspect_ratio != "adaptive":
-        payload["aspectRatio"] = aspect_ratio
-    elif first_frame_url is None:
-        payload["aspectRatio"] = "16:9"
-    if negative_prompt.strip():
-        payload["negativePrompt"] = negative_prompt.strip()
-    if seed >= 0:
-        payload["seed"] = seed
-    if first_frame_url is not None:
-        payload["image"] = str(first_frame_url)
-    if last_frame_url is not None:
-        payload["lastFrame"] = str(last_frame_url)
-    return payload
-
-
-def _kling_turbo_video_adapter(
-    model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    del negative_prompt, generate_audio, seed
-    if not 3 <= duration_seconds <= 15:
-        raise GMIValidationError(
-            f"{model_id} supports duration_seconds between 3 and 15 (got {duration_seconds})."
-        )
-    if resolution not in ("720p", "1080p"):
-        raise GMIValidationError(
-            f"{model_id} supports resolutions 720p or 1080p (got {resolution!r})."
-        )
-
-    is_i2v = first_frame_url is not None or str(model_id).endswith("-i2v")
-    payload: dict[str, Any] = {
-        "duration": str(duration_seconds),
-        "resolution": resolution,
-    }
-
-    if is_i2v:
-        if first_frame_url is None:
-            raise GMIValidationError(f"{model_id} requires a first_frame image.")
-        if last_frame_url is not None:
-            raise GMIValidationError(
-                f"{model_id} does not support last_frame; use kling-v3-image-to-video, "
-                "veo-3.1-*, or wan3.0-video for start+end frame interpolation."
-            )
-        payload["first_frame"] = str(first_frame_url)
-        if prompt.strip():
-            payload["prompt"] = prompt.strip()
-    else:
-        payload["prompt"] = _require_non_empty_text(prompt, field_name="prompt")
-        if aspect_ratio not in ("16:9", "9:16", "1:1"):
-            raise GMIValidationError(
-                f"{model_id} supports aspect_ratio 16:9, 9:16, or 1:1 (got {aspect_ratio!r})."
-            )
-        payload["aspect_ratio"] = aspect_ratio
-
-    return payload
-
-
-def _kling_v3_video_adapter(
-    model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    del seed
-    if not 3 <= duration_seconds <= 15:
-        raise GMIValidationError(
-            f"{model_id} supports duration_seconds between 3 and 15 (got {duration_seconds})."
-        )
-    mode = _KLING_V3_MODE_MAP.get(resolution)
-    if mode is None:
-        raise GMIValidationError(
-            f"{model_id} supports resolutions 720p, 1080p, or 4k (got {resolution!r})."
-        )
-
-    is_i2v = first_frame_url is not None or "image-to-video" in str(model_id)
-    payload: dict[str, Any] = {
-        "prompt": _require_non_empty_text(prompt, field_name="prompt"),
-        "duration": str(duration_seconds),
-        "mode": mode,
-        "sound": "on" if generate_audio else "off",
-    }
-    if negative_prompt.strip():
-        payload["negative_prompt"] = negative_prompt.strip()
-
-    if is_i2v:
-        if first_frame_url is None:
-            raise GMIValidationError(f"{model_id} requires a first_frame image.")
-        payload["image"] = str(first_frame_url)
-        if last_frame_url is not None:
-            payload["image_tail"] = str(last_frame_url)
-    else:
-        if aspect_ratio not in ("16:9", "9:16", "1:1"):
-            raise GMIValidationError(
-                f"{model_id} supports aspect_ratio 16:9, 9:16, or 1:1 (got {aspect_ratio!r})."
-            )
-        payload["aspect_ratio"] = aspect_ratio
-
-    return payload
-
-
-def _wan3_video_adapter(
-    model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    del generate_audio
-    if not 2 <= duration_seconds <= 30:
-        raise GMIValidationError(
-            f"{model_id} supports duration_seconds between 2 and 30 (got {duration_seconds})."
-        )
-    mapped_res = _WAN3_RESOLUTION_MAP.get(resolution)
-    if mapped_res is None:
-        raise GMIValidationError(
-            f"{model_id} supports resolutions 480p, 720p, or 1080p (got {resolution!r})."
-        )
-    if aspect_ratio not in ("16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"):
-        raise GMIValidationError(f"{model_id} does not support aspect_ratio {aspect_ratio!r}.")
-
-    payload: dict[str, Any] = {
-        "prompt": _require_non_empty_text(prompt, field_name="prompt"),
-        "resolution": mapped_res,
-        "ratio": aspect_ratio,
-        "duration": duration_seconds,
-        "prompt_extend": True,
-        "watermark": False,
-    }
-    if negative_prompt.strip():
-        payload["negative_prompt"] = negative_prompt.strip()
-    if seed >= 0:
-        payload["seed"] = seed
-    if first_frame_url is not None:
-        payload["first_frame"] = str(first_frame_url)
-    if last_frame_url is not None:
-        payload["last_frame"] = str(last_frame_url)
-    return payload
-
-
-def _wan26_t2v_adapter(
-    model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    if first_frame_url is not None or last_frame_url is not None:
-        raise GMIValidationError(f"{model_id} is text-to-video only.")
-    if duration_seconds not in (5, 10, 15):
-        raise GMIValidationError(
-            f"{model_id} supports duration_seconds of 5, 10, or 15 (got {duration_seconds})."
-        )
-    size = _WAN26_SIZE_MAP.get((aspect_ratio, resolution))
-    if size is None:
-        raise GMIValidationError(
-            f"{model_id} does not support aspect_ratio={aspect_ratio!r} "
-            f"at resolution={resolution!r}."
-        )
-    payload: dict[str, Any] = {
-        "prompt": _require_non_empty_text(prompt, field_name="prompt"),
-        "size": size,
-        "duration": duration_seconds,
-        "audio": generate_audio,
-        "prompt_extend": True,
-        "watermark": False,
-    }
-    if negative_prompt.strip():
-        payload["negative_prompt"] = negative_prompt.strip()
-    if seed >= 0:
-        payload["seed"] = seed
-    return payload
-
-
-def _passthrough_video_adapter(
-    _model_id: ModelId,
-    prompt: str,
-    aspect_ratio: str,
-    resolution: str,
-    duration_seconds: int,
-    negative_prompt: str,
-    generate_audio: bool,
-    seed: int,
-    first_frame_url: PublicMediaUrl | None,
-    last_frame_url: PublicMediaUrl | None,
-) -> dict[str, Any]:
-    del aspect_ratio, resolution, duration_seconds, negative_prompt, generate_audio, seed
-    payload: dict[str, Any] = {}
-    if prompt.strip():
-        payload["prompt"] = prompt.strip()
-    elif first_frame_url is None:
-        raise GMIValidationError("prompt must not be empty for text-to-video generation.")
-    if first_frame_url is not None:
-        payload["image"] = str(first_frame_url)
-    if last_frame_url is not None:
-        payload["last_frame"] = str(last_frame_url)
-    return payload
+@dataclass(frozen=True, slots=True)
+class VideoBuildInput:
+    model_id: ModelId
+    params: VideoGenerationParams
+    mode: VideoMode
+    has_first_frame: bool = False
+    has_last_frame: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class VideoModelSpec:
-    model_id: str
     adapter: VideoAdapter
     supports_t2v: bool
     supports_i2v: bool
+    allowed_resolutions: tuple[str, ...] = ()
+    duration_choices: tuple[int, ...] | None = None
+    duration_range: tuple[int, int] | None = None
+    allowed_t2v_ratios: tuple[str, ...] = ()
+    allowed_i2v_ratios: tuple[str, ...] = ()
+    supports_last_frame: bool = True
+    first_frame_key: str = "image"
+    last_frame_key: str | None = "last_frame"
 
+
+VideoAdapter = Callable[[VideoModelSpec, VideoBuildInput], dict[str, Any]]
+
+
+def _validate_video_constraints(spec: VideoModelSpec, req: VideoBuildInput) -> None:
+    p = req.params
+    if spec.duration_choices is not None and p.duration_seconds not in spec.duration_choices:
+        choices_str = ", ".join(str(d) for d in spec.duration_choices)
+        raise GMIValidationError(
+            f"{req.model_id} supports duration_seconds of {choices_str} (got {p.duration_seconds})."
+        )
+    if spec.duration_range is not None:
+        lo, hi = spec.duration_range
+        if not lo <= p.duration_seconds <= hi:
+            raise GMIValidationError(
+                f"{req.model_id} supports duration_seconds between {lo} and {hi} "
+                f"(got {p.duration_seconds})."
+            )
+    if spec.allowed_resolutions and p.resolution not in spec.allowed_resolutions:
+        allowed_str = ", ".join(spec.allowed_resolutions)
+        raise GMIValidationError(
+            f"{req.model_id} supports resolutions {allowed_str} (got {p.resolution!r})."
+        )
+    allowed_ratios = spec.allowed_t2v_ratios if req.mode == "t2v" else spec.allowed_i2v_ratios
+    if allowed_ratios and p.aspect_ratio not in allowed_ratios:
+        ratios_str = ", ".join(allowed_ratios)
+        raise GMIValidationError(
+            f"{req.model_id} supports aspect_ratio {ratios_str} for {req.mode} "
+            f"(got {p.aspect_ratio!r})."
+        )
+    if req.mode == "i2v" and not req.has_first_frame:
+        raise GMIValidationError(f"{req.model_id} requires a first_frame image.")
+    if req.has_last_frame and not spec.supports_last_frame:
+        raise GMIValidationError(
+            f"{req.model_id} does not support last_frame; use kling-v3-image-to-video, "
+            "veo-3.1-*, or wan3.0-video for start+end frame interpolation."
+        )
+
+
+def _veo31_video_adapter(spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    _validate_video_constraints(spec, req)
+    p = req.params
+    payload: dict[str, Any] = {
+        "prompt": _require_non_empty_text(p.prompt, field_name="prompt"),
+        "durationSeconds": p.duration_seconds,
+        "resolution": p.resolution,
+        "generateAudio": p.generate_audio,
+    }
+    if p.aspect_ratio != "adaptive":
+        payload["aspectRatio"] = p.aspect_ratio
+    if p.negative_prompt.strip():
+        payload["negativePrompt"] = p.negative_prompt.strip()
+    if p.seed >= 0:
+        payload["seed"] = p.seed
+    return payload
+
+
+def _kling_turbo_video_adapter(spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    _validate_video_constraints(spec, req)
+    p = req.params
+    payload: dict[str, Any] = {"duration": str(p.duration_seconds), "resolution": p.resolution}
+    if req.mode == "i2v":
+        if p.prompt.strip():
+            payload["prompt"] = p.prompt.strip()
+    else:
+        payload["prompt"] = _require_non_empty_text(p.prompt, field_name="prompt")
+        payload["aspect_ratio"] = p.aspect_ratio
+    return payload
+
+
+def _kling_v3_video_adapter(spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    _validate_video_constraints(spec, req)
+    p = req.params
+    payload: dict[str, Any] = {
+        "prompt": _require_non_empty_text(p.prompt, field_name="prompt"),
+        "duration": str(p.duration_seconds),
+        "mode": _KLING_V3_MODE_MAP[p.resolution],
+        "sound": "on" if p.generate_audio else "off",
+    }
+    if p.negative_prompt.strip():
+        payload["negative_prompt"] = p.negative_prompt.strip()
+    if req.mode == "t2v":
+        payload["aspect_ratio"] = p.aspect_ratio
+    return payload
+
+
+def _wan3_video_adapter(spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    _validate_video_constraints(spec, req)
+    p = req.params
+    payload: dict[str, Any] = {
+        "prompt": _require_non_empty_text(p.prompt, field_name="prompt"),
+        "resolution": _WAN3_RESOLUTION_MAP[p.resolution],
+        "ratio": p.aspect_ratio,
+        "duration": p.duration_seconds,
+        "prompt_extend": True,
+        "watermark": False,
+    }
+    if p.negative_prompt.strip():
+        payload["negative_prompt"] = p.negative_prompt.strip()
+    if p.seed >= 0:
+        payload["seed"] = p.seed
+    return payload
+
+
+def _wan26_t2v_adapter(spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    if req.has_first_frame or req.has_last_frame:
+        raise GMIValidationError(f"{req.model_id} is text-to-video only.")
+    _validate_video_constraints(spec, req)
+    p = req.params
+    size = _WAN26_SIZE_MAP.get((p.aspect_ratio, p.resolution))
+    if size is None:
+        raise GMIValidationError(
+            f"{req.model_id} does not support aspect_ratio={p.aspect_ratio!r} "
+            f"at resolution={p.resolution!r}."
+        )
+    payload: dict[str, Any] = {
+        "prompt": _require_non_empty_text(p.prompt, field_name="prompt"),
+        "size": size,
+        "duration": p.duration_seconds,
+        "audio": p.generate_audio,
+        "prompt_extend": True,
+        "watermark": False,
+    }
+    if p.negative_prompt.strip():
+        payload["negative_prompt"] = p.negative_prompt.strip()
+    if p.seed >= 0:
+        payload["seed"] = p.seed
+    return payload
+
+
+def _passthrough_video_adapter(_spec: VideoModelSpec, req: VideoBuildInput) -> dict[str, Any]:
+    if req.params.prompt.strip():
+        return {"prompt": req.params.prompt.strip()}
+    if not req.has_first_frame:
+        raise GMIValidationError("prompt must not be empty for text-to-video generation.")
+    return {}
+
+
+_VEO31_FULL_SPEC = VideoModelSpec(
+    adapter=_veo31_video_adapter,
+    supports_t2v=True,
+    supports_i2v=True,
+    allowed_resolutions=("720p", "1080p", "4k"),
+    duration_choices=(4, 6, 8),
+    allowed_t2v_ratios=("16:9", "9:16"),
+    allowed_i2v_ratios=("16:9", "9:16", "adaptive"),
+    first_frame_key="image",
+    last_frame_key="lastFrame",
+)
+_VEO31_LITE_SPEC = replace(_VEO31_FULL_SPEC, allowed_resolutions=("720p", "1080p"))
+_WAN3_SPEC = VideoModelSpec(
+    adapter=_wan3_video_adapter,
+    supports_t2v=True,
+    supports_i2v=True,
+    allowed_resolutions=("480p", "720p", "1080p"),
+    duration_range=(2, 30),
+    allowed_t2v_ratios=("16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"),
+    allowed_i2v_ratios=("16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"),
+    first_frame_key="first_frame",
+    last_frame_key="last_frame",
+)
+_PASSTHROUGH_VIDEO_SPEC = VideoModelSpec(
+    adapter=_passthrough_video_adapter,
+    supports_t2v=True,
+    supports_i2v=True,
+    first_frame_key="image",
+    last_frame_key="last_frame",
+)
+
+_KLING_TURBO_T2V_SPEC = VideoModelSpec(
+    adapter=_kling_turbo_video_adapter,
+    supports_t2v=True,
+    supports_i2v=False,
+    allowed_resolutions=("720p", "1080p"),
+    duration_range=(3, 15),
+    allowed_t2v_ratios=("16:9", "9:16", "1:1"),
+    supports_last_frame=False,
+    first_frame_key="first_frame",
+    last_frame_key=None,
+)
+_KLING_V3_T2V_SPEC = VideoModelSpec(
+    adapter=_kling_v3_video_adapter,
+    supports_t2v=True,
+    supports_i2v=False,
+    allowed_resolutions=("720p", "1080p", "4k"),
+    duration_range=(3, 15),
+    allowed_t2v_ratios=("16:9", "9:16", "1:1"),
+    first_frame_key="image",
+    last_frame_key="image_tail",
+)
 
 VIDEO_MODEL_REGISTRY: Mapping[str, VideoModelSpec] = {
-    "veo-3.1-fast-generate-001": VideoModelSpec(
-        "veo-3.1-fast-generate-001", _veo31_video_adapter, True, True
+    "veo-3.1-fast-generate-001": _VEO31_FULL_SPEC,
+    "veo-3.1-generate-001": _VEO31_FULL_SPEC,
+    "veo-3.1-lite-generate-001": _VEO31_LITE_SPEC,
+    "kling-3.0-turbo-t2v": _KLING_TURBO_T2V_SPEC,
+    "kling-3.0-turbo-i2v": replace(
+        _KLING_TURBO_T2V_SPEC, supports_t2v=False, supports_i2v=True, allowed_t2v_ratios=()
     ),
-    "veo-3.1-generate-001": VideoModelSpec(
-        "veo-3.1-generate-001", _veo31_video_adapter, True, True
+    "kling-v3-text-to-video": _KLING_V3_T2V_SPEC,
+    "kling-v3-image-to-video": replace(
+        _KLING_V3_T2V_SPEC, supports_t2v=False, supports_i2v=True, allowed_t2v_ratios=()
     ),
-    "veo-3.1-lite-generate-001": VideoModelSpec(
-        "veo-3.1-lite-generate-001", _veo31_video_adapter, True, True
+    "wan3.0-video": _WAN3_SPEC,
+    "wan3.0-video-prime": _WAN3_SPEC,
+    "wan2.6-t2v": VideoModelSpec(
+        adapter=_wan26_t2v_adapter,
+        supports_t2v=True,
+        supports_i2v=False,
+        allowed_resolutions=("720p", "1080p"),
+        duration_choices=(5, 10, 15),
+        supports_last_frame=False,
+        first_frame_key="image",
+        last_frame_key=None,
     ),
-    "kling-3.0-turbo-t2v": VideoModelSpec(
-        "kling-3.0-turbo-t2v", _kling_turbo_video_adapter, True, False
-    ),
-    "kling-3.0-turbo-i2v": VideoModelSpec(
-        "kling-3.0-turbo-i2v", _kling_turbo_video_adapter, False, True
-    ),
-    "kling-v3-text-to-video": VideoModelSpec(
-        "kling-v3-text-to-video", _kling_v3_video_adapter, True, False
-    ),
-    "kling-v3-image-to-video": VideoModelSpec(
-        "kling-v3-image-to-video", _kling_v3_video_adapter, False, True
-    ),
-    "wan3.0-video": VideoModelSpec("wan3.0-video", _wan3_video_adapter, True, True),
-    "wan3.0-video-prime": VideoModelSpec("wan3.0-video-prime", _wan3_video_adapter, True, True),
-    "wan2.6-t2v": VideoModelSpec("wan2.6-t2v", _wan26_t2v_adapter, True, False),
 }
 
+TEXT_TO_VIDEO_MODEL_CHOICES: tuple[str, ...] = (
+    *(k for k, spec in VIDEO_MODEL_REGISTRY.items() if spec.supports_t2v),
+    "custom",
+)
+IMAGE_TO_VIDEO_MODEL_CHOICES: tuple[str, ...] = (
+    *(k for k, spec in VIDEO_MODEL_REGISTRY.items() if spec.supports_i2v),
+    "custom",
+)
 
-def build_text_to_video_payload(params: TextToVideoParams) -> tuple[ModelId, dict[str, Any]]:
-    """Build (model_id, payload) for a GMI Cloud Text-to-Video request."""
+
+def prepare_video_request(
+    params: VideoGenerationParams,
+    *,
+    mode: VideoMode,
+    has_first_frame: bool = False,
+    has_last_frame: bool = False,
+) -> PreparedRequest:
+    """Validate all video params + timing once before uploading any frame bytes."""
+    _require_positive_finite(params.poll_interval_seconds, field_name="poll_interval_seconds")
+    _require_positive_finite(params.max_wait_seconds, field_name="max_wait_seconds")
     model_id = resolve_model_id(params.model, params.custom_model_id)
     extra = parse_extra_params_json(params.extra_params_json)
 
-    spec = VIDEO_MODEL_REGISTRY.get(str(model_id))
-    if spec is not None and not spec.supports_t2v:
+    spec = VIDEO_MODEL_REGISTRY.get(str(model_id), _PASSTHROUGH_VIDEO_SPEC)
+    if mode == "t2v" and not spec.supports_t2v:
         raise GMIValidationError(
             f"{model_id} is an image-to-video model; use GMICloudImageToVideo instead."
         )
-    adapter = spec.adapter if spec is not None else _passthrough_video_adapter
-    payload = adapter(
-        model_id,
-        params.prompt,
-        params.aspect_ratio,
-        params.resolution,
-        params.duration_seconds,
-        params.negative_prompt,
-        params.generate_audio,
-        params.seed,
-        None,
-        None,
+    if mode == "i2v" and not spec.supports_i2v:
+        raise GMIValidationError(
+            f"{model_id} is a text-to-video model; use GMICloudTextToVideo instead."
+        )
+
+    req = VideoBuildInput(
+        model_id=model_id,
+        params=params,
+        mode=mode,
+        has_first_frame=has_first_frame,
+        has_last_frame=has_last_frame,
     )
-    payload.update(extra)
-    return model_id, payload
+    return PreparedRequest(
+        model_id=model_id,
+        base_payload=spec.adapter(spec, req),
+        extra_params=extra,
+        first_frame_key=spec.first_frame_key,
+        last_frame_key=spec.last_frame_key,
+    )
+
+
+def finalize_video_request(
+    prepared: PreparedRequest,
+    *,
+    first_frame_url: PublicMediaUrl | None = None,
+    last_frame_url: PublicMediaUrl | None = None,
+) -> tuple[ModelId, dict[str, Any]]:
+    """Attach uploaded frame URLs and merge extra_params_json onto a prepared video request."""
+    payload = dict(prepared.base_payload)
+    if first_frame_url is not None:
+        payload[prepared.first_frame_key] = str(first_frame_url)
+    if last_frame_url is not None and prepared.last_frame_key is not None:
+        payload[prepared.last_frame_key] = str(last_frame_url)
+    payload.update(prepared.extra_params)
+    return prepared.model_id, payload
+
+
+def build_text_to_video_payload(params: VideoGenerationParams) -> tuple[ModelId, dict[str, Any]]:
+    """Build (model_id, payload) for a GMI Cloud Text-to-Video request."""
+    return finalize_video_request(prepare_video_request(params, mode="t2v"))
 
 
 def build_image_to_video_payload(
-    params: ImageToVideoParams,
+    params: VideoGenerationParams,
     *,
     first_frame_url: PublicMediaUrl,
     last_frame_url: PublicMediaUrl | None = None,
 ) -> tuple[ModelId, dict[str, Any]]:
     """Build (model_id, payload) for a GMI Cloud Image-to-Video request."""
-    model_id = resolve_model_id(params.model, params.custom_model_id)
-    extra = parse_extra_params_json(params.extra_params_json)
-
-    spec = VIDEO_MODEL_REGISTRY.get(str(model_id))
-    if spec is not None and not spec.supports_i2v:
-        raise GMIValidationError(
-            f"{model_id} is a text-to-video model; use GMICloudTextToVideo instead."
-        )
-    adapter = spec.adapter if spec is not None else _passthrough_video_adapter
-    payload = adapter(
-        model_id,
-        params.prompt,
-        params.aspect_ratio,
-        params.resolution,
-        params.duration_seconds,
-        params.negative_prompt,
-        params.generate_audio,
-        params.seed,
-        first_frame_url,
-        last_frame_url,
+    prepared = prepare_video_request(
+        params, mode="i2v", has_first_frame=True, has_last_frame=last_frame_url is not None
     )
-    payload.update(extra)
-    return model_id, payload
+    return finalize_video_request(
+        prepared, first_frame_url=first_frame_url, last_frame_url=last_frame_url
+    )
 
 
 # --- Audio / TTS payload adapters ---
@@ -843,94 +825,96 @@ def build_image_to_video_payload(
 TtsAdapter = Callable[[ModelId, TextToSpeechParams], dict[str, Any]]
 
 
+def _validate_speaking_rate(rate: float) -> None:
+    if not math.isfinite(rate) or not 0.5 <= rate <= 2.0:
+        raise GMIValidationError("speaking_rate must be a finite number between 0.5 and 2.0.")
+
+
 def _inworld_tts_adapter(_model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
     if params.audio_format not in TTS_AUDIO_FORMAT_CHOICES:
         raise GMIValidationError(
             f"audio_format must be one of {TTS_AUDIO_FORMAT_CHOICES}, got {params.audio_format!r}."
         )
-    if not 0.5 <= params.speaking_rate <= 2.0:
-        raise GMIValidationError("speaking_rate must be between 0.5 and 2.0.")
-    voice_id = params.voice_id.strip() or "Dennis"
+    _validate_speaking_rate(params.speaking_rate)
     return {
         "text": _require_non_empty_text(params.text, field_name="text"),
-        "voice_id": voice_id,
+        "voice_id": params.voice_id.strip() or "Dennis",
         "audio_encoding": params.audio_format.upper(),
         "sample_rate_hertz": params.sample_rate,
         "speaking_rate": params.speaking_rate,
     }
 
 
-def _minimax_tts_adapter(_model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
+def _minimax_tts_adapter(model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
     if params.emotion not in TTS_EMOTION_CHOICES:
         raise GMIValidationError(
             f"emotion must be one of {TTS_EMOTION_CHOICES}, got {params.emotion!r}."
         )
-    if not 0.5 <= params.speaking_rate <= 2.0:
-        raise GMIValidationError("speaking_rate must be between 0.5 and 2.0.")
-    # MiniMax supports mp3 and flac; map default 'wav' cleanly to 'mp3'.
-    fmt = "mp3" if params.audio_format == "wav" else params.audio_format
-    if fmt not in ("mp3", "flac"):
-        raise GMIValidationError(f"MiniMax TTS supports format mp3 or flac, got {fmt!r}.")
-    sr = params.sample_rate if params.sample_rate in _MINIMAX_SUPPORTED_SAMPLE_RATES else 32000
-    voice_id = params.voice_id.strip() or "English_expressive_narrator"
+    _validate_speaking_rate(params.speaking_rate)
+    if params.audio_format not in ("mp3", "flac"):
+        raise GMIValidationError(
+            f"{model_id} supports audio_format 'mp3' or 'flac' (got {params.audio_format!r}). "
+            "Use 'mp3'/'flac' with PyAV ('av') installed, or switch to inworld-tts-2 for 'wav'."
+        )
+    if params.sample_rate not in _MINIMAX_SUPPORTED_SAMPLE_RATES:
+        supported = ", ".join(str(r) for r in sorted(_MINIMAX_SUPPORTED_SAMPLE_RATES))
+        raise GMIValidationError(
+            f"{model_id} supports sample_rate in [{supported}] (got {params.sample_rate})."
+        )
     return {
         "text": _require_non_empty_text(params.text, field_name="text"),
-        "voice_id": voice_id,
+        "voice_id": params.voice_id.strip() or "English_expressive_narrator",
         "speed": params.speaking_rate,
         "emotion": params.emotion,
-        "format": fmt,
-        "audio_sample_rate": str(sr),
+        "format": params.audio_format,
+        "audio_sample_rate": str(params.sample_rate),
         "channel": "2",
     }
 
 
-def _chatterbox_tts_adapter(_model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
+def _chatterbox_tts_adapter(model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
     voice_uuid = _require_non_empty_text(params.voice_id, field_name="voice_id (voice_uuid)")
-    out_fmt = "wav" if params.audio_format == "flac" else params.audio_format
-    if out_fmt not in ("wav", "mp3"):
+    if params.audio_format not in ("wav", "mp3"):
         raise GMIValidationError(
-            f"Chatterbox-tts supports output_format wav or mp3, got {out_fmt!r}."
+            f"{model_id} supports audio_format 'wav' or 'mp3' (got {params.audio_format!r})."
         )
     return {
         "data": _require_non_empty_text(params.text, field_name="text"),
         "voice_uuid": voice_uuid,
-        "output_format": out_fmt,
+        "output_format": params.audio_format,
         "sample_rate": params.sample_rate,
     }
 
 
 def _passthrough_tts_adapter(_model_id: ModelId, params: TextToSpeechParams) -> dict[str, Any]:
-    return {
-        "text": _require_non_empty_text(params.text, field_name="text"),
-    }
+    return {"text": _require_non_empty_text(params.text, field_name="text")}
 
 
 @dataclass(frozen=True, slots=True)
 class TtsModelSpec:
-    model_id: str
     adapter: TtsAdapter
 
 
+_INWORLD_TTS_SPEC = TtsModelSpec(_inworld_tts_adapter)
+_MINIMAX_TTS_SPEC = TtsModelSpec(_minimax_tts_adapter)
+
 TTS_MODEL_REGISTRY: Mapping[str, TtsModelSpec] = {
-    "inworld-tts-2": TtsModelSpec("inworld-tts-2", _inworld_tts_adapter),
-    "inworld-tts-2-flash": TtsModelSpec("inworld-tts-2-flash", _inworld_tts_adapter),
-    "minimax-tts-speech-2.8-hd": TtsModelSpec("minimax-tts-speech-2.8-hd", _minimax_tts_adapter),
-    "minimax-tts-speech-2.8-turbo": TtsModelSpec(
-        "minimax-tts-speech-2.8-turbo", _minimax_tts_adapter
-    ),
-    "minimax-tts-speech-2.6-hd": TtsModelSpec("minimax-tts-speech-2.6-hd", _minimax_tts_adapter),
-    "minimax-tts-speech-2.6-turbo": TtsModelSpec(
-        "minimax-tts-speech-2.6-turbo", _minimax_tts_adapter
-    ),
-    "Chatterbox-tts": TtsModelSpec("Chatterbox-tts", _chatterbox_tts_adapter),
+    "inworld-tts-2": _INWORLD_TTS_SPEC,
+    "inworld-tts-2-flash": _INWORLD_TTS_SPEC,
+    "minimax-tts-speech-2.8-hd": _MINIMAX_TTS_SPEC,
+    "minimax-tts-speech-2.8-turbo": _MINIMAX_TTS_SPEC,
+    "minimax-tts-speech-2.6-hd": _MINIMAX_TTS_SPEC,
+    "minimax-tts-speech-2.6-turbo": _MINIMAX_TTS_SPEC,
+    "Chatterbox-tts": TtsModelSpec(_chatterbox_tts_adapter),
 }
+TTS_MODEL_CHOICES: tuple[str, ...] = (*TTS_MODEL_REGISTRY, "custom")
 
 
 def build_tts_payload(params: TextToSpeechParams) -> tuple[ModelId, dict[str, Any]]:
     """Build (model_id, payload) for a GMI Cloud Audio/TTS request."""
+    _require_positive_finite(params.max_wait_seconds, field_name="max_wait_seconds")
     model_id = resolve_model_id(params.model, params.custom_model_id)
     extra = parse_extra_params_json(params.extra_params_json)
-
     spec = TTS_MODEL_REGISTRY.get(str(model_id))
     adapter = spec.adapter if spec is not None else _passthrough_tts_adapter
     payload = adapter(model_id, params)

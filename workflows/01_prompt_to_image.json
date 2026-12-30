@@ -83,7 +83,10 @@
         {
           "name": "prompt",
           "type": "STRING",
-          "link": 3
+          "link": 3,
+          "widget": {
+            "name": "prompt"
+          }
         },
         {
           "name": "credentials",
@@ -115,6 +118,7 @@
         "Node name for S&R": "GMICloudTextToImage"
       },
       "widgets_values": [
+        "",
         "seedream-5.0-lite",
         "1:1 (2048x2048)",
         1,

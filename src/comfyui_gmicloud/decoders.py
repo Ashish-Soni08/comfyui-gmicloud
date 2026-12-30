@@ -10,9 +10,19 @@ from comfyui_gmicloud.credentials import (
     ModelId,
     PublicMediaUrl,
     RequestId,
+    validate_request_id,
     validate_url,
 )
 from comfyui_gmicloud.errors import GMIProtocolError, GMIValidationError
+
+PendingStatus = Literal["dispatched", "queued", "processing"]
+MediaType = Literal["image", "video", "audio"]
+
+_PENDING_STATUSES: Mapping[str, PendingStatus] = {
+    "dispatched": "dispatched",
+    "queued": "queued",
+    "processing": "processing",
+}
 
 
 def assert_never(value: NoReturn) -> NoReturn:
@@ -25,7 +35,7 @@ class PendingJob:
     kind: Literal["pending"]
     request_id: RequestId
     model: ModelId
-    status: Literal["dispatched", "queued", "processing"]
+    status: PendingStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +44,16 @@ class SucceededJob:
     request_id: RequestId
     model: ModelId
     outcome: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedJob:
+    """Terminal succeeded Request Queue job guaranteed to carry an outcome dict."""
+
+    kind: Literal["completed"]
+    request_id: RequestId
+    model: ModelId
+    outcome: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,21 +95,30 @@ def _require_mapping(raw: Any, *, context: str) -> Mapping[str, Any]:
     return raw
 
 
+def _optional_str(mapping: Mapping[str, Any], key: str) -> str | None:
+    val = mapping.get(key)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned or None
+    return None
+
+
 def _extract_failure_reason(data: Mapping[str, Any]) -> str:
-    for key in ("error_message", "error", "message", "detail"):
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, Mapping):
-            nested = val.get("message") or val.get("detail") or val.get("error")
-            if isinstance(nested, str) and nested.strip():
-                return nested.strip()
+    containers: list[Mapping[str, Any]] = [data]
     outcome = data.get("outcome")
     if isinstance(outcome, Mapping):
-        for key in ("error", "error_message", "message", "detail"):
-            val = outcome.get(key)
+        containers.append(outcome)
+
+    for container in containers:
+        for key in ("error_message", "error", "message", "detail"):
+            val = container.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+            if isinstance(val, Mapping):
+                for nested_key in ("message", "detail", "error"):
+                    nested = _optional_str(val, nested_key)
+                    if nested is not None:
+                        return nested
     return "Job failed without a server error detail."
 
 
@@ -104,41 +133,31 @@ def decode_job_state(
     raw_request_id = data.get("request_id")
     if not isinstance(raw_request_id, str) or not raw_request_id.strip():
         raise GMIProtocolError("Request Queue response is missing a valid 'request_id'.")
-    request_id = RequestId(raw_request_id.strip())
+    try:
+        request_id = validate_request_id(raw_request_id)
+    except GMIValidationError as exc:
+        raise GMIProtocolError(f"Request Queue response has unsafe 'request_id': {exc}") from exc
 
-    raw_model = data.get("model")
-    if isinstance(raw_model, str) and raw_model.strip():
-        model = ModelId(raw_model.strip())
+    raw_model = _optional_str(data, "model")
+    if raw_model is not None:
+        model = ModelId(raw_model)
     elif fallback_model is not None:
         model = fallback_model
     else:
         raise GMIProtocolError("Request Queue response is missing 'model'.")
 
-    raw_status = data.get("status")
-    if not isinstance(raw_status, str) or not raw_status.strip():
+    raw_status = _optional_str(data, "status")
+    if raw_status is None:
         raise GMIProtocolError(f"Request Queue response for {request_id} is missing 'status'.")
-    status = raw_status.strip().lower()
+    status = raw_status.lower()
 
-    if status == "dispatched":
+    pending_status = _PENDING_STATUSES.get(status)
+    if pending_status is not None:
         return PendingJob(
             kind="pending",
             request_id=request_id,
             model=model,
-            status="dispatched",
-        )
-    if status == "queued":
-        return PendingJob(
-            kind="pending",
-            request_id=request_id,
-            model=model,
-            status="queued",
-        )
-    if status == "processing":
-        return PendingJob(
-            kind="pending",
-            request_id=request_id,
-            model=model,
-            status="processing",
+            status=pending_status,
         )
     if status == "success":
         raw_outcome = data.get("outcome")
@@ -183,11 +202,11 @@ def decode_upload_url_response(
 ) -> UploadTarget:
     """Decode the Step-1 POST /upload-url response."""
     data = _require_mapping(raw, context="Upload API response")
-    raw_upload_url = data.get("upload_url")
-    raw_public_url = data.get("public_url")
-    if not isinstance(raw_upload_url, str) or not raw_upload_url.strip():
+    raw_upload_url = _optional_str(data, "upload_url")
+    raw_public_url = _optional_str(data, "public_url")
+    if raw_upload_url is None:
         raise GMIProtocolError("Upload API response is missing 'upload_url'.")
-    if not isinstance(raw_public_url, str) or not raw_public_url.strip():
+    if raw_public_url is None:
         raise GMIProtocolError("Upload API response is missing 'public_url'.")
 
     try:
@@ -235,18 +254,23 @@ def _collect_url_list(
     seen: set[str],
     out: list[PublicMediaUrl],
     allow_insecure_http: bool,
+    type_filter: MediaType | None = None,
 ) -> None:
     if not isinstance(raw_items, list):
         return
     for item in raw_items:
         if isinstance(item, str):
-            _collect_url(
-                item,
-                seen=seen,
-                out=out,
-                allow_insecure_http=allow_insecure_http,
-            )
+            if type_filter is None:
+                _collect_url(
+                    item,
+                    seen=seen,
+                    out=out,
+                    allow_insecure_http=allow_insecure_http,
+                )
         elif isinstance(item, Mapping):
+            item_type = _optional_str(item, "type")
+            if type_filter is not None and (item_type is None or item_type.lower() != type_filter):
+                continue
             _collect_url(
                 item.get("url"),
                 seen=seen,
@@ -259,55 +283,55 @@ def extract_media_urls(
     outcome: Mapping[str, Any],
     *,
     allow_insecure_http: bool = False,
+    expected_type: MediaType | None = None,
 ) -> tuple[PublicMediaUrl, ...]:
     """Extract media artifact URLs across all verified GMI Cloud outcome schemas.
 
-    Supported shapes:
-      - outcome.media_urls: [{"id": ..., "url": "..."}] or ["..."]
-      - outcome.media: [{"type": "audio"|"image"|"video", "url": "..."}]
-      - outcome.video_url: "..."
-      - outcome.audio_url: "..."
-      - outcome.image_url: "..." / outcome.image_urls: [...]
+    When ``expected_type`` is specified (``"image"``, ``"video"``, or ``"audio"``),
+    matching typed fields (e.g. ``video_url`` and ``media`` entries with matching ``type``)
+    are prioritized ahead of untyped or mismatched items so thumbnails never shadow
+    the primary artifact.
     """
     seen: set[str] = set()
     urls: list[PublicMediaUrl] = []
 
-    _collect_url_list(
-        outcome.get("media_urls"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
-    _collect_url_list(
-        outcome.get("media"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
-    _collect_url(
-        outcome.get("video_url"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
-    _collect_url(
-        outcome.get("audio_url"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
-    _collect_url(
-        outcome.get("image_url"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
-    _collect_url_list(
-        outcome.get("image_urls"),
-        seen=seen,
-        out=urls,
-        allow_insecure_http=allow_insecure_http,
-    )
+    if expected_type is not None:
+        # Priority 1: explicit typed keys and typed media[] entries.
+        _collect_url(
+            outcome.get(f"{expected_type}_url"),
+            seen=seen,
+            out=urls,
+            allow_insecure_http=allow_insecure_http,
+        )
+        _collect_url_list(
+            outcome.get(f"{expected_type}_urls"),
+            seen=seen,
+            out=urls,
+            allow_insecure_http=allow_insecure_http,
+        )
+        _collect_url_list(
+            outcome.get("media"),
+            seen=seen,
+            out=urls,
+            allow_insecure_http=allow_insecure_http,
+            type_filter=expected_type,
+        )
+        if urls:
+            return tuple(urls)
+
+    for key, is_list in (
+        ("media_urls", True),
+        ("media", True),
+        ("video_url", False),
+        ("audio_url", False),
+        ("image_url", False),
+        ("image_urls", True),
+    ):
+        raw_val = outcome.get(key)
+        if is_list:
+            _collect_url_list(raw_val, seen=seen, out=urls, allow_insecure_http=allow_insecure_http)
+        else:
+            _collect_url(raw_val, seen=seen, out=urls, allow_insecure_http=allow_insecure_http)
 
     if not urls:
         raise GMIProtocolError(
@@ -326,9 +350,9 @@ def _extract_message_content(message: Mapping[str, Any]) -> str:
         parts: list[str] = []
         for item in content:
             if isinstance(item, Mapping):
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
+                text = _optional_str(item, "text")
+                if text is not None:
+                    parts.append(text)
         if parts:
             return "\n".join(parts)
     raise GMIProtocolError("LLM response message contains no text content.")
@@ -344,10 +368,7 @@ def decode_chat_completion(raw: Any, *, fallback_model: str) -> LlmResult:
     message = _require_mapping(first_choice.get("message"), context="choice message")
     content = _extract_message_content(message)
 
-    raw_model = data.get("model")
-    model_str = (
-        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else fallback_model
-    )
+    model_str = _optional_str(data, "model") or fallback_model
     return LlmResult(content=content, model=ModelId(model_str))
 
 
@@ -372,28 +393,16 @@ def decode_autoroute_response(raw: Any) -> LlmResult:
     metadata = data.get("routing_metadata")
     meta_map: Mapping[str, Any] = metadata if isinstance(metadata, Mapping) else {}
 
-    selected_model = meta_map.get("selected_model") or data.get("model")
-    if not isinstance(selected_model, str) or not selected_model.strip():
-        selected_model = "gmi-router"
-
-    task_type = meta_map.get("task_type")
-    selected_mode = meta_map.get("selected_mode")
-    recommendation_id = meta_map.get("recommendation_id")
+    selected_model = _optional_str(meta_map, "selected_model") or _optional_str(data, "model")
+    if selected_model is None:
+        raise GMIProtocolError("Autoroute response is missing 'selected_model' / 'model'.")
 
     return LlmResult(
         content=content,
-        model=ModelId(selected_model.strip()),
-        task_type=task_type.strip() if isinstance(task_type, str) and task_type.strip() else None,
-        selected_mode=(
-            selected_mode.strip()
-            if isinstance(selected_mode, str) and selected_mode.strip()
-            else None
-        ),
-        recommendation_id=(
-            recommendation_id.strip()
-            if isinstance(recommendation_id, str) and recommendation_id.strip()
-            else None
-        ),
+        model=ModelId(selected_model),
+        task_type=_optional_str(meta_map, "task_type"),
+        selected_mode=_optional_str(meta_map, "selected_mode"),
+        recommendation_id=_optional_str(meta_map, "recommendation_id"),
     )
 
 
@@ -403,11 +412,9 @@ def decode_request_queue_models(raw: Any) -> tuple[ModelId, ...]:
     raw_ids = data.get("model_ids")
     if not isinstance(raw_ids, list):
         raise GMIProtocolError("Request Queue models response is missing 'model_ids' list.")
-    result: list[ModelId] = []
-    for item in raw_ids:
-        if isinstance(item, str) and item.strip():
-            result.append(ModelId(item.strip()))
-    return tuple(result)
+    return tuple(
+        ModelId(item.strip()) for item in raw_ids if isinstance(item, str) and item.strip()
+    )
 
 
 def decode_llm_models(raw: Any) -> tuple[ModelId, ...]:
@@ -420,11 +427,11 @@ def decode_llm_models(raw: Any) -> tuple[ModelId, ...]:
     for entry in entries:
         if not isinstance(entry, Mapping):
             continue
-        raw_id = entry.get("id")
-        if isinstance(raw_id, str) and raw_id.strip():
-            result.append(ModelId(raw_id.strip()))
+        raw_id = _optional_str(entry, "id")
+        if raw_id is not None:
+            result.append(ModelId(raw_id))
         else:
-            fallback_obj = entry.get("object")
-            if isinstance(fallback_obj, str) and fallback_obj.strip() and fallback_obj != "model":
-                result.append(ModelId(fallback_obj.strip()))
+            fallback_obj = _optional_str(entry, "object")
+            if fallback_obj is not None and fallback_obj != "model":
+                result.append(ModelId(fallback_obj))
     return tuple(result)

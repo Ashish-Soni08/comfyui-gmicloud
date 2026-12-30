@@ -125,7 +125,10 @@
         {
           "name": "prompt",
           "type": "STRING",
-          "link": 5
+          "link": 5,
+          "widget": {
+            "name": "prompt"
+          }
         },
         {
           "name": "credentials",
@@ -157,6 +160,7 @@
         "Node name for S&R": "GMICloudTextToVideo"
       },
       "widgets_values": [
+        "",
         "wan3.0-video",
         "16:9",
         "720p",
@@ -182,7 +186,10 @@
         {
           "name": "text",
           "type": "STRING",
-          "link": 6
+          "link": 6,
+          "widget": {
+            "name": "text"
+          }
         },
         {
           "name": "credentials",
@@ -214,6 +221,7 @@
         "Node name for S&R": "GMICloudTextToSpeech"
       },
       "widgets_values": [
+        "",
         "inworld-tts-2",
         "Dennis",
         1.0,
