@@ -57,7 +57,7 @@ from comfyui_gmicloud.services import (  # noqa: E402
 _EST_LLM_USD = 0.01
 _EST_IMAGE_USD = 0.04
 _EST_TTS_USD = 0.01
-_EST_KLING_I2V_USD = 0.35
+_EST_I2V_USD = 0.20
 _EST_VEO_T2V_USD = 0.60
 
 
@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     # Account for both direct LLM and GMI Router calls plus image and TTS.
     planned_spend = (2 * _EST_LLM_USD) + _EST_IMAGE_USD + _EST_TTS_USD
     if not args.skip_video:
-        planned_spend += _EST_KLING_I2V_USD
+        planned_spend += _EST_I2V_USD
         if args.include_veo:
             planned_spend += _EST_VEO_T2V_USD
 
@@ -167,13 +167,13 @@ def main(argv: list[str] | None = None) -> int:
             f"[2/6] LLM OK (direct={direct_res.selected_model}, router={router_res.selected_model})"
         )
 
-        # 3. Image generation (seedream-5.0-lite)
+        # 3. Image generation (gemini-2.5-flash-image)
         img_res = generate_image(
             creds,
             ImageGenerationParams(
                 prompt=direct_res.enhanced_prompt,
-                model="seedream-5.0-lite",
-                aspect_or_size="1:1 (2048x2048)",
+                model="gemini-2.5-flash-image",
+                aspect_or_size="16:9",
                 num_images=1,
             ),
             client=rq,
@@ -207,14 +207,16 @@ def main(argv: list[str] | None = None) -> int:
             print("[5/6] Video steps skipped (--skip-video).")
             return 0
 
-        # 5. Image-to-Video with automatic 2-step /upload-url (kling-3.0-turbo-i2v, 3s 720p)
+        # 5. Image-to-Video with automatic 2-step /upload-url (veo-3.1-lite-generate-001, 4s 720p)
         i2v_res = generate_image_to_video(
             creds,
             ImageToVideoParams(
                 prompt=router_res.enhanced_prompt,
-                model="kling-3.0-turbo-i2v",
+                model="veo-3.1-lite-generate-001",
+                aspect_ratio="16:9",
                 resolution="720p",
-                duration_seconds=3,
+                duration_seconds=4,
+                generate_audio=False,
             ),
             first_frame_bytes=png_bytes,
             client=rq,
