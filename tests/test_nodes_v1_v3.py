@@ -183,6 +183,28 @@ def test_seed_control_after_generate_false_and_tts_blank_voice_default_in_v1_and
     assert v3_tts_inputs["voice_id"]["default"] == ""
 
 
+def test_default_node_models_match_live_verified_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_comfy_api(monkeypatch)
+    from comfyui_gmicloud import nodes_v3
+
+    expected_defaults = {
+        "GMICloudTextToImage": "gemini-2.5-flash-image",
+        "GMICloudTextToVideo": "veo-3.1-lite-generate-001",
+        "GMICloudImageToVideo": "veo-3.1-lite-generate-001",
+    }
+    for node_id, expected_model in expected_defaults.items():
+        v1_options, v1_opts = NODE_CLASS_MAPPINGS[node_id].INPUT_TYPES()["required"]["model"]
+        assert v1_options[0] == expected_model
+        assert v1_opts["default"] == expected_model
+
+        v3_cls = getattr(nodes_v3, node_id)
+        v3_inputs = {inp["name"]: inp for inp in v3_cls.define_schema().inputs}
+        assert v3_inputs["model"]["options"][0] == expected_model
+        assert v3_inputs["model"]["default"] == expected_model
+
+
 def test_is_changed_and_fingerprint_handle_omitted_linked_inputs_and_hash_tensor_pixels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

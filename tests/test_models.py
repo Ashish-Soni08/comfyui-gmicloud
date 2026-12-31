@@ -47,6 +47,29 @@ def test_model_choices_are_derived_from_registries() -> None:
     assert set(IMAGE_MODEL_REGISTRY).issubset(set(IMAGE_MODEL_CHOICES))
 
 
+def test_default_models_target_live_verified_choices() -> None:
+    assert IMAGE_MODEL_CHOICES[0] == "gemini-2.5-flash-image"
+    assert TEXT_TO_VIDEO_MODEL_CHOICES[0] == "veo-3.1-lite-generate-001"
+    assert IMAGE_TO_VIDEO_MODEL_CHOICES[0] == "veo-3.1-lite-generate-001"
+
+    img_mid, img_payload = build_image_payload(ImageGenerationParams(prompt="Forest cabin"))
+    assert img_mid == ModelId("gemini-2.5-flash-image")
+    assert img_payload == {"prompt": "Forest cabin", "aspect_ratio": "1:1"}
+
+    t2v_mid, t2v_payload = build_text_to_video_payload(TextToVideoParams(prompt="Ocean waves"))
+    assert t2v_mid == ModelId("veo-3.1-lite-generate-001")
+    assert t2v_payload["aspectRatio"] == "16:9"
+    assert t2v_payload["resolution"] == "720p"
+
+    i2v_mid, i2v_payload = build_image_to_video_payload(
+        ImageToVideoParams(prompt="Gentle pan"),
+        first_frame_url=REF_URL_1,
+    )
+    assert i2v_mid == ModelId("veo-3.1-lite-generate-001")
+    assert i2v_payload["image"] == str(REF_URL_1)
+    assert i2v_payload["resolution"] == "720p"
+
+
 def test_image_payloads_per_family_and_seedream_batch_contracts() -> None:
     mid, payload = build_image_payload(
         ImageGenerationParams(

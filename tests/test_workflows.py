@@ -65,6 +65,27 @@ def test_expected_three_workflows_exist() -> None:
     ]
 
 
+def test_starter_workflows_use_live_verified_models() -> None:
+    expected_by_type = {
+        "GMICloudTextToImage": "gemini-2.5-flash-image",
+        "GMICloudTextToVideo": "veo-3.1-lite-generate-001",
+        "GMICloudImageToVideo": "veo-3.1-lite-generate-001",
+        "GMICloudTextToSpeech": "inworld-tts-2",
+    }
+    for workflow_path in WORKFLOW_FILES:
+        text = workflow_path.read_text(encoding="utf-8")
+        assert "seedream-5.0-lite" not in text
+        assert "kling-3.0-turbo-i2v" not in text
+        raw = json.loads(text)
+        for node in raw["nodes"]:
+            node_type = node["type"]
+            if node_type in expected_by_type:
+                assert node["widgets_values"][1] == expected_by_type[node_type], (
+                    f"{workflow_path.name} node {node['id']} ({node_type}) should use "
+                    f"{expected_by_type[node_type]!r}, got {node['widgets_values'][1]!r}"
+                )
+
+
 @pytest.mark.parametrize("workflow_path", WORKFLOW_FILES, ids=lambda p: p.name)
 def test_workflow_v3_schema_widgets_links_and_secret_hygiene(
     workflow_path: Path,

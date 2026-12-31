@@ -171,14 +171,38 @@ def _decode_json_body(response: httpx.Response, *, context: str) -> Any:
         ) from exc
 
 
-def _raise_for_terminal_failure(state: FailedJob | CancelledJob) -> NoReturn:
+def _build_network_error(
+    exc: httpx.HTTPError,
+    *,
+    api_key: str,
+    context: str,
+    request_id: str | None = None,
+) -> GMINetworkError:
+    detail = _format_excerpt(str(exc), api_key=api_key)
+    suffix = f": {detail}" if detail else ""
+    return GMINetworkError(
+        f"Network error during {context} ({exc.__class__.__name__}){suffix}",
+        request_id=request_id,
+        body_excerpt=detail,
+    )
+
+
+def _raise_for_terminal_failure(
+    state: FailedJob | CancelledJob,
+    *,
+    api_key: str,
+) -> NoReturn:
     if isinstance(state, FailedJob):
+        safe_detail = (
+            _format_excerpt(state.error_message, api_key=api_key)
+            or "Job failed without a server error detail."
+        )
         raise GMIJobFailedError(
-            f"GMI Cloud job {state.request_id} ({state.model}) failed: {state.error_message}",
+            f"GMI Cloud job {state.request_id} ({state.model}) failed: {safe_detail}",
             request_id=str(state.request_id),
             model=str(state.model),
             status="failed",
-            detail=state.error_message,
+            detail=safe_detail,
         )
     raise GMIJobFailedError(
         f"GMI Cloud job {state.request_id} ({state.model}) was cancelled.",
@@ -302,6 +326,7 @@ class _BaseHttpClient:
         )
         attempts = (self._max_retries + 1) if idempotent else 1
 
+        network_error: GMINetworkError | None = None
         for attempt in range(attempts):
             try:
                 response = self._send_with_safe_redirects(
@@ -316,11 +341,15 @@ class _BaseHttpClient:
                 if attempt + 1 < attempts:
                     self._sleep(min(0.5 * (2**attempt), 4.0))
                     continue
-                raise GMINetworkError(
-                    f"Network error during {context}: {exc.__class__.__name__}",
+                # Raise outside the except block so neither __cause__ nor __context__
+                # retains the raw httpx.HTTPError / Request carrying Authorization headers.
+                network_error = _build_network_error(
+                    exc,
+                    api_key=str(self._credentials.api_key),
+                    context=context,
                     request_id=request_id,
-                    body_excerpt=str(exc).replace(str(self._credentials.api_key), "***"),
-                ) from exc
+                )
+                break
 
             if (
                 idempotent
@@ -331,6 +360,8 @@ class _BaseHttpClient:
                 continue
             return response
 
+        if network_error is not None:
+            raise network_error
         raise AssertionError("Unreachable: attempts is always >= 1.")
 
     def _request_checked(
@@ -636,7 +667,7 @@ class RequestQueueClient(_BaseHttpClient):
                 continue
 
             if isinstance(state, (FailedJob, CancelledJob)):
-                _raise_for_terminal_failure(state)
+                _raise_for_terminal_failure(state, api_key=str(self._credentials.api_key))
 
             if isinstance(state, PendingJob):
                 if check_interrupted is not None:
@@ -715,6 +746,7 @@ class RequestQueueClient(_BaseHttpClient):
         )
         attempts = self._max_retries + 1
 
+        network_error: GMINetworkError | None = None
         for attempt in range(attempts):
             try:
                 status_code, raw = self._stream_download_once(validated_url, context=context)
@@ -722,10 +754,12 @@ class RequestQueueClient(_BaseHttpClient):
                 if attempt + 1 < attempts:
                     self._sleep(min(0.5 * (2**attempt), 4.0))
                     continue
-                raise GMINetworkError(
-                    f"Network error during {context}: {exc.__class__.__name__}",
-                    body_excerpt=str(exc).replace(str(self._credentials.api_key), "***"),
-                ) from exc
+                network_error = _build_network_error(
+                    exc,
+                    api_key=str(self._credentials.api_key),
+                    context=context,
+                )
+                break
 
             if status_code in _TRANSIENT_STATUS_CODES:
                 if attempt + 1 < attempts:
@@ -740,6 +774,8 @@ class RequestQueueClient(_BaseHttpClient):
                 raise GMIProtocolError("Downloaded media artifact was empty.")
             return raw
 
+        if network_error is not None:
+            raise network_error
         raise AssertionError("Unreachable: attempts is always >= 1.")
 
 

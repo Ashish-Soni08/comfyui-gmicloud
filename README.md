@@ -2,8 +2,8 @@
 
 ComfyUI custom nodes for **GMI Cloud** covering four generative modalities behind a single `GMI_API_KEY`:
 
-- **Image generation** (`GMICloudTextToImage`): Seedream 5.0 Lite/Pro, Seedream 4.0, GPT-Image 2, Gemini Image, plus custom Request Queue model IDs and automatic reference image upload.
-- **Video generation** (`GMICloudTextToVideo`, `GMICloudImageToVideo`): Google Veo 3.1 (Fast, Standard, Lite), Kling 3.0 Turbo, Kling v3, Wan 3.0 / 3.0 Prime, Wan 2.6, with automatic two-step `/upload-url` handling for local ComfyUI `IMAGE` tensors (first frame and optional last frame).
+- **Image generation** (`GMICloudTextToImage`): Gemini Image (`gemini-2.5-flash-image` default), Seedream 5.0 Lite/Pro, Seedream 4.0, GPT-Image 2, plus custom Request Queue model IDs and automatic reference image upload.
+- **Video generation** (`GMICloudTextToVideo`, `GMICloudImageToVideo`): Google Veo 3.1 (Lite default, Fast, Standard), Kling 3.0 Turbo, Kling v3, Wan 3.0 / 3.0 Prime, Wan 2.6, with automatic two-step `/upload-url` handling for local ComfyUI `IMAGE` tensors (first frame and optional last frame).
 - **Audio & Text-to-Speech** (`GMICloudTextToSpeech`): Inworld TTS 2 / 2 Flash, MiniMax Speech 2.8 / 2.6, Chatterbox TTS, returning ComfyUI's native `AUDIO` dict (`{"waveform": Tensor[1, C, T], "sample_rate": int}`).
 - **LLM Prompt Enhancement & GMI Router** (`GMICloudLLMPromptEnhancer`): OpenAI-compatible GMI Cloud LLM Inference (`https://api.gmi-serving.com/v1/chat/completions`) and GMI Router (`https://console.gmicloud.ai/api/v1/ie/recommendation/autoroute`) in `balanced`, `quality`, or `cost` mode.
 
@@ -104,10 +104,10 @@ Live API calls are **not** run during automated CI or default tests. Once `GMI_A
 ```bash
 export GMI_API_KEY="your-gmi-api-key"
 
-# Cheap smoke check: model listing + direct LLM + GMI Router + Seedream 5.0 Lite + Inworld TTS 2
+# Cheap smoke check: model listing + direct LLM + GMI Router + gemini-2.5-flash-image + Inworld TTS 2
 python3 scripts/verify_live.py --confirm-spend --skip-video --max-usd 0.20
 
-# Full multimodal check including 2-step /upload-url + kling-3.0-turbo-i2v (3s @ 720p)
+# Full multimodal check including 2-step /upload-url + veo-3.1-lite-generate-001 (4s @ 720p)
 python3 scripts/verify_live.py --confirm-spend --max-usd 1.50
 
 # Optional: also run a 4s 720p veo-3.1-fast-generate-001 T2V check
@@ -115,6 +115,8 @@ python3 scripts/verify_live.py --confirm-spend --include-veo --max-usd 1.50
 ```
 
 Downloaded live verification artifacts are saved under your system temp directory (`comfyui-gmicloud-live/`, outside the repository).
+
+> **Model availability note:** Default node settings, starter workflows, and `scripts/verify_live.py` target models verified end-to-end against GMI Cloud (`deepseek-ai/DeepSeek-V3-0324`, GMI Router, `gemini-2.5-flash-image`, `veo-3.1-lite-generate-001`, and `inworld-tts-2`). Additional adapters (Seedream, Kling, Wan, GPT-Image 2, MiniMax, Chatterbox) are implemented from GMI Cloud API specs and remain subject to live worker availability.
 
 ## License
 

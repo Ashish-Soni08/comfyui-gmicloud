@@ -198,7 +198,7 @@ def _require_aspect_ratio(aspect_or_size: str, *, model_id: ModelId) -> str:
 @dataclass(frozen=True, slots=True)
 class ImageGenerationParams:
     prompt: str
-    model: str = "seedream-5.0-lite"
+    model: str = "gemini-2.5-flash-image"
     aspect_or_size: str = "1:1 (2048x2048)"
     num_images: int = 1
     quality: str = "medium"
@@ -214,7 +214,7 @@ class VideoGenerationParams:
     """Unified parameter object for both Text-to-Video and Image-to-Video generation."""
 
     prompt: str = ""
-    model: str = "veo-3.1-fast-generate-001"
+    model: str = "veo-3.1-lite-generate-001"
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
     duration_seconds: int = 6
@@ -446,13 +446,13 @@ _GEMINI_IMAGE_SPEC = ImageModelSpec(adapter=_gemini_image_adapter, max_ref_image
 _PASSTHROUGH_IMAGE_SPEC = ImageModelSpec(adapter=_passthrough_image_adapter)
 
 IMAGE_MODEL_REGISTRY: Mapping[str, ImageModelSpec] = {
+    "gemini-2.5-flash-image": _GEMINI_IMAGE_SPEC,
+    "gemini-3-pro-image": _GEMINI_IMAGE_SPEC,
+    "gemini-3.1-flash-image": _GEMINI_IMAGE_SPEC,
     "seedream-5.0-lite": _SEEDREAM5_SPEC,
     "seedream-5.0-pro": _SEEDREAM5_SPEC,
     "seedream-4-0-250828": _SEEDREAM4_SPEC,
     "gpt-image-2-generate": ImageModelSpec(adapter=_gpt_image2_adapter, max_ref_images=0),
-    "gemini-2.5-flash-image": _GEMINI_IMAGE_SPEC,
-    "gemini-3-pro-image": _GEMINI_IMAGE_SPEC,
-    "gemini-3.1-flash-image": _GEMINI_IMAGE_SPEC,
 }
 IMAGE_MODEL_CHOICES: tuple[str, ...] = (*IMAGE_MODEL_REGISTRY, "custom")
 
@@ -710,9 +710,9 @@ _KLING_V3_T2V_SPEC = VideoModelSpec(
 )
 
 VIDEO_MODEL_REGISTRY: Mapping[str, VideoModelSpec] = {
+    "veo-3.1-lite-generate-001": _VEO31_LITE_SPEC,
     "veo-3.1-fast-generate-001": _VEO31_FULL_SPEC,
     "veo-3.1-generate-001": _VEO31_FULL_SPEC,
-    "veo-3.1-lite-generate-001": _VEO31_LITE_SPEC,
     "kling-3.0-turbo-t2v": _KLING_TURBO_T2V_SPEC,
     "kling-3.0-turbo-i2v": replace(
         _KLING_TURBO_T2V_SPEC, supports_t2v=False, supports_i2v=True, allowed_t2v_ratios=()

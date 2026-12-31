@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Iterator
 
 import httpx
@@ -435,8 +436,8 @@ def test_download_bytes_never_sends_authorization_and_streams_under_cap(
 def test_network_error_raises_gmi_network_error_with_none_status_code(
     mock_server: MockHttpServer,
 ) -> None:
-    def raise_connect_error(_req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused")
+    def raise_connect_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=req)
 
     with (
         httpx.Client(transport=httpx.MockTransport(raise_connect_error)) as http,
@@ -451,6 +452,145 @@ def test_network_error_raises_gmi_network_error_with_none_status_code(
         rq.list_models()
     assert isinstance(exc_info.value, GMIApiError)
     assert exc_info.value.status_code is None
+    assert "connection refused" in str(exc_info.value)
+
+
+def test_job_failed_error_redacts_api_key_in_message_detail_and_traceback(
+    mock_server: MockHttpServer,
+) -> None:
+    secret = "gmi-super-secret-live-token-9876"
+    creds = mock_server.make_credentials(api_key=secret)
+
+    # Immediate failure on POST
+    mock_server.add_json_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _req: (
+            200,
+            {
+                "request_id": "req-fail-post",
+                "model": "gemini-2.5-flash-image",
+                "status": "failed",
+                "error_message": f"upstream auth failed for {secret}",
+            },
+        ),
+    )
+    with RequestQueueClient(creds, sleep_fn=lambda _: None) as client:
+        try:
+            client.submit_and_wait(ModelId("gemini-2.5-flash-image"), {"prompt": "Cabin"})
+            pytest.fail("Expected GMIJobFailedError on immediate failure")
+        except GMIJobFailedError as exc:
+            tb = traceback.format_exc()
+            assert exc.status == "failed"
+            assert secret not in str(exc)
+            assert secret not in repr(exc)
+            assert secret not in exc.detail
+            assert secret not in tb
+            assert "***" in str(exc)
+            assert "***" in exc.detail
+
+    # Failure observed on subsequent GET poll
+    mock_server.add_json_route(
+        "POST",
+        "/api/v1/ie/requestqueue/apikey/requests",
+        lambda _req: (
+            200,
+            {
+                "request_id": "req-fail-poll",
+                "model": "gemini-2.5-flash-image",
+                "status": "queued",
+            },
+        ),
+    )
+    mock_server.add_json_route(
+        "GET",
+        "/api/v1/ie/requestqueue/apikey/requests/req-fail-poll",
+        lambda _req: (
+            200,
+            {
+                "request_id": "req-fail-poll",
+                "model": "gemini-2.5-flash-image",
+                "status": "failed",
+                "error": f"worker rejected bearer {secret}",
+            },
+        ),
+    )
+    with RequestQueueClient(creds, sleep_fn=lambda _: None) as client:
+        try:
+            client.submit_and_wait(ModelId("gemini-2.5-flash-image"), {"prompt": "Cabin"})
+            pytest.fail("Expected GMIJobFailedError on polled failure")
+        except GMIJobFailedError as exc:
+            tb = traceback.format_exc()
+            assert secret not in str(exc)
+            assert secret not in repr(exc)
+            assert secret not in exc.detail
+            assert secret not in tb
+            assert "***" in str(exc)
+            assert "***" in exc.detail
+
+
+def test_network_error_suppresses_raw_httpx_cause_and_redacts_secret_in_traceback(
+    mock_server: MockHttpServer,
+) -> None:
+    secret = "gmi-super-secret-network-token-4321"
+    creds = mock_server.make_credentials(api_key=secret)
+
+    # 1. Authenticated API call failing with httpx.ConnectError carrying Authorization header
+    def raise_auth_connect_error(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("authorization") == f"Bearer {secret}"
+        raise httpx.ConnectError(f"dial tcp failed with key={secret}", request=req)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(raise_auth_connect_error)) as http,
+        RequestQueueClient(
+            creds,
+            http_client=http,
+            sleep_fn=lambda _: None,
+            max_idempotent_retries=0,
+        ) as rq,
+    ):
+        try:
+            rq.list_models()
+            pytest.fail("Expected GMINetworkError on authenticated request")
+        except GMINetworkError as exc:
+            tb = traceback.format_exc()
+            assert exc.__cause__ is None
+            assert exc.__context__ is None
+            assert secret not in str(exc)
+            assert secret not in repr(exc)
+            assert secret not in exc.body_excerpt
+            assert secret not in tb
+            assert "ConnectError" in str(exc)
+            assert "***" in str(exc)
+            assert "***" in exc.body_excerpt
+
+    # 2. Artifact download failing with httpx.ReadTimeout
+    def raise_download_timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timed out reading {secret}", request=req)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(raise_download_timeout)) as http,
+        RequestQueueClient(
+            creds,
+            http_client=http,
+            sleep_fn=lambda _: None,
+            max_idempotent_retries=0,
+        ) as rq,
+    ):
+        try:
+            rq.download_bytes(f"{mock_server.base_url}/artifacts/out.bin")
+            pytest.fail("Expected GMINetworkError on download")
+        except GMINetworkError as exc:
+            tb = traceback.format_exc()
+            assert exc.__cause__ is None
+            assert exc.__context__ is None
+            assert secret not in str(exc)
+            assert secret not in repr(exc)
+            assert secret not in exc.body_excerpt
+            assert secret not in tb
+            assert "ReadTimeout" in str(exc)
+            assert "***" in str(exc)
+            assert "***" in exc.body_excerpt
 
 
 def test_retry_safety_post_never_retried_get_retried(mock_server: MockHttpServer) -> None:

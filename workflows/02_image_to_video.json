@@ -69,7 +69,7 @@
       },
       "widgets_values": [
         "A serene alpine lake reflecting snow-capped mountains at golden hour, 35mm film photography",
-        "seedream-5.0-lite",
+        "gemini-2.5-flash-image",
         "16:9 (2560x1440)",
         1,
         "medium",
@@ -125,7 +125,7 @@
       },
       "widgets_values": [
         "Slow cinematic drone push-in over gentle ripples on the water as golden clouds drift past",
-        "veo-3.1-fast-generate-001",
+        "veo-3.1-lite-generate-001",
         "16:9",
         "720p",
         6,
