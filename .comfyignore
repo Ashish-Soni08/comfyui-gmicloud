@@ -1,0 +1,15 @@
+# Exclude development, CI, test, and local environment files from ComfyUI Registry bundles
+tests/
+scripts/
+.github/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.env
+.env.*
+.gitignore
+.comfyignore

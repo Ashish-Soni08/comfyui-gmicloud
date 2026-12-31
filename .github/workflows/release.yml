@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verification only without publishing to ComfyUI Registry"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify package, metadata, and tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint and format check (ruff)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Type check (mypy --strict)
+        run: mypy --strict src/comfyui_gmicloud
+
+      - name: Run offline test suite (pytest)
+        run: pytest -v
+
+      - name: Verify package version and ComfyUI Registry metadata
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject.get("project", {})
+          comfy = pyproject.get("tool", {}).get("comfy", {})
+
+          version = project.get("version", "")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Invalid [project].version in pyproject.toml: {version!r}")
+
+          publisher_id = comfy.get("PublisherId", "").strip()
+          if not publisher_id:
+              raise SystemExit("Missing [tool.comfy].PublisherId in pyproject.toml")
+
+          init_text = pathlib.Path("src/comfyui_gmicloud/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          if not match or match.group(1) != version:
+              found = match.group(1) if match else None
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml has {version!r}, "
+                  f"src/comfyui_gmicloud/__init__.py has {found!r}"
+              )
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{version}"
+              if ref_name != expected_tag:
+                  raise SystemExit(
+                      f"Tag mismatch: pushed tag {ref_name!r} does not match "
+                      f"pyproject.toml version {expected_tag!r}"
+                  )
+
+          print(f"Verified version {version} for PublisherId {publisher_id!r}")
+          PY
+
+  publish-comfy-registry:
+    name: Publish to ComfyUI Registry
+    needs: verify
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    environment: comfy-registry
+
+    steps:
+      - name: Verify REGISTRY_ACCESS_TOKEN secret is configured
+        env:
+          REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$REGISTRY_ACCESS_TOKEN" ]; then
+            echo "::error::Missing REGISTRY_ACCESS_TOKEN secret in the 'comfy-registry' GitHub environment."
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Publish custom node to ComfyUI Registry
+        uses: Comfy-Org/publish-node-action@main
+        with:
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-comfy-registry
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --generate-notes

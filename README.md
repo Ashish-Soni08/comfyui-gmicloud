@@ -118,6 +118,14 @@ Downloaded live verification artifacts are saved under your system temp director
 
 > **Model availability note:** Default node settings, starter workflows, and `scripts/verify_live.py` target models verified end-to-end against GMI Cloud (`deepseek-ai/DeepSeek-V3-0324`, GMI Router, `gemini-2.5-flash-image`, `veo-3.1-lite-generate-001`, and `inworld-tts-2`). Additional adapters (Seedream, Kling, Wan, GPT-Image 2, MiniMax, Chatterbox) are implemented from GMI Cloud API specs and remain subject to live worker availability.
 
+## Releasing
+
+Maintainers publish new versions to the ComfyUI Registry and GitHub Releases via `.github/workflows/release.yml`:
+
+1. Bump `version` in `pyproject.toml` and `__version__` in `src/comfyui_gmicloud/__init__.py`.
+2. Add the release entry to [CHANGELOG.md](CHANGELOG.md) and commit to `main`.
+3. Create and push a matching semver tag (for example, `git tag v0.1.0 && git push origin v0.1.0`).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
