@@ -17,7 +17,17 @@ ComfyUI custom nodes for **GMI Cloud** covering four generative modalities behin
 
 ## Installation
 
-### Option 1: Clone into ComfyUI `custom_nodes`
+### Option 1: ComfyUI Registry (Recommended)
+
+Install from the [ComfyUI Registry](https://registry.comfy.org/nodes/comfyui-gmicloud) using `comfy-cli`:
+
+```bash
+comfy node registry-install comfyui-gmicloud
+```
+
+You can also search for **GMI Cloud** (`comfyui-gmicloud`) in ComfyUI Manager, then restart ComfyUI. All 6 nodes appear under the **GMI Cloud** category.
+
+### Option 2: Clone into ComfyUI `custom_nodes`
 
 ```bash
 cd /path/to/ComfyUI/custom_nodes
@@ -28,7 +38,7 @@ pip install -r requirements.txt
 
 Restart ComfyUI. All 6 nodes appear under the **GMI Cloud** category.
 
-### Option 2: Editable Python install (development & testing)
+### Option 3: Editable Python install (development & testing)
 
 ```bash
 git clone https://github.com/Ashish-Soni08/comfyui-gmicloud.git
